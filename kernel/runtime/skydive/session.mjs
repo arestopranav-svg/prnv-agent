@@ -1,4 +1,4 @@
-// Typed, fresh-session subset of SkydiveTransceiver. No account, network,
+// Typed, fresh-session subset of PrnvTransceiver. No account, network,
 // history, microphone or device access here. A session ID binds two replies
 // from the same peer. It does not authenticate the signaling service.
 import {randomUUID} from 'node:crypto';
@@ -7,22 +7,22 @@ import timing from './timing.json' with {type:'json'};
 export const channelOptions = Object.freeze({negotiated:true, id:0});
 
 function identifier(value, kind) {
-  if (typeof value !== 'string' || !value.trim() || value.length > 256) throw Error('Invalid Skydive ' + kind + ' ID');
+  if (typeof value !== 'string' || !value.trim() || value.length > 256) throw Error('Invalid Prnv ' + kind + ' ID');
   return value;
 }
 
 export function offerBody({type, sdp}) {
-  if (type !== 'offer' || typeof sdp !== 'string' || !sdp) throw Error('Invalid Skydive offer');
+  if (type !== 'offer' || typeof sdp !== 'string' || !sdp) throw Error('Invalid Prnv offer');
   // Local peers see this offer. For authenticated calls the kernel takes
   // only the SDP and constructs its own session.
-  // TODO: Match ANDROID when SkydiveSignaling retires PROTOTYPE_PLATFORM.
+  // TODO: Match ANDROID when PrnvSignaling retires PROTOTYPE_PLATFORM.
   return {session:{type:'skydive', computer:{platform:'macos'}},
     transport:{type:'webrtc', dcid:channelOptions.id, sdp}};
 }
 
 function validate(instruction) {
   if (typeof instruction !== 'string' || !instruction.trim() || instruction.length > 8192)
-    throw Error('A typed Skydive instruction is required');
+    throw Error('A typed Prnv instruction is required');
 }
 
 // A startup error can contain arbitrary text, including the offer. Report
@@ -38,7 +38,7 @@ function serviceError(event, beforeCreation) {
     'session','unsupported','invalid','missing','required','unknown','expected','allowed','unavailable',
     'command','status','result','results','interrupted','cancelled','failed','code','timestamp','error','value',
   ].filter(name => terms.includes(name));
-  const error = Error('Skydive service error' + (categories.length ? ' (' + categories.join(',') + ')' : ''));
+  const error = Error('Prnv service error' + (categories.length ? ' (' + categories.join(',') + ')' : ''));
   // Only a refusal before session.created guarantees that neither text
   // nor a frame could have reached the peer.
   if (beforeCreation && categories.includes('platform')) error.code = 'SKYDIVE_PLATFORM';
@@ -61,7 +61,7 @@ export function typedSession({instruction, voice = false, send, ready, close, co
     if (results.size > 65536) throw Error('Command session limit reached');
     send({...body, event_id});
   }
-  function deadline(reason = 'Skydive input handshake timed out') {
+  function deadline(reason = 'Prnv input handshake timed out') {
     const timer = setTimeout(() => {
       stop();
       close(Error(reason));
@@ -85,11 +85,11 @@ export function typedSession({instruction, voice = false, send, ready, close, co
       if (disconnected) return;
       disconnected = true;
       reconnect = Promise.withResolvers();
-      timeout = deadline('Skydive peer disconnected');
+      timeout = deadline('Prnv peer disconnected');
       linkChanged(false);
     } else if (['failed','disconnected','closed'].includes(state)) {
       stop();
-      close(Error('Skydive peer ' + state));
+      close(Error('Prnv peer ' + state));
     }
   }
 
@@ -100,12 +100,12 @@ export function typedSession({instruction, voice = false, send, ready, close, co
   }
   // One outstanding submission. Never replay text after a missing receipt.
   async function append(text) {
-    if (ended || !active) throw Error('No active Skydive session');
+    if (ended || !active) throw Error('No active Prnv session');
     // A follow-up taken off the kernel queue has not been sent yet. Wait
     // through the existing bounded ICE recovery, never resend after submit.
     if (reconnect) await reconnect.promise;
-    if (ended || disconnected) throw Error('Skydive peer disconnected');
-    if (receipt) throw Error('Skydive input already pending');
+    if (ended || disconnected) throw Error('Prnv peer disconnected');
+    if (receipt) throw Error('Prnv input already pending');
     validate(text);
     redirect();
     timeout = deadline();
@@ -113,7 +113,7 @@ export function typedSession({instruction, voice = false, send, ready, close, co
     try { submit(text, completion); }
     catch {
       stop();
-      close(Error('Could not send Skydive instruction'));
+      close(Error('Could not send Prnv instruction'));
     }
     return completion.promise;
   }
@@ -121,7 +121,7 @@ export function typedSession({instruction, voice = false, send, ready, close, co
     const {session, transport} = body ?? {};
     if (ended || id || transport?.type !== 'webrtc' || typeof transport.sdp !== 'string' ||
         !transport.sdp.trim() || (transport.dcid !== undefined && transport.dcid !== channelOptions.id))
-      throw Error('Invalid Skydive answer');
+      throw Error('Invalid Prnv answer');
     id = identifier(session?.id, 'session');
     return {type:'answer', sdp:transport.sdp};
   }
@@ -130,7 +130,7 @@ export function typedSession({instruction, voice = false, send, ready, close, co
     ended = true;
     reconnect?.resolve();
     results.clear();
-    receipt?.completion?.reject(Error('Skydive ended before input receipt'));
+    receipt?.completion?.reject(Error('Prnv ended before input receipt'));
     instruction = receipt = undefined;
   }
   function disconnect() {
@@ -144,19 +144,19 @@ export function typedSession({instruction, voice = false, send, ready, close, co
   async function receive(data) {
     if (ended) return;
     try {
-      if (typeof data !== 'string' || Buffer.byteLength(data) > 65536) throw Error('Invalid Skydive event');
+      if (typeof data !== 'string' || Buffer.byteLength(data) > 65536) throw Error('Invalid Prnv event');
       let event;
-      try { event = JSON.parse(data); } catch { throw Error('Invalid Skydive JSON'); }
+      try { event = JSON.parse(data); } catch { throw Error('Invalid Prnv JSON'); }
       if (event?.type === 'error') throw serviceError(event, !active && !receipt);
       if (event?.type === 'closed') {
-        if (!active || event.reason !== 'server_closed') throw Error('Unexpected Skydive closure');
+        if (!active || event.reason !== 'server_closed') throw Error('Unexpected Prnv closure');
         stop();
         close();
         return;
       }
-      if (!id) throw Error('Skydive answer required');
+      if (!id) throw Error('Prnv answer required');
       if (event?.type === 'session.created') {
-        if (active || receipt || event.session?.id !== id) throw Error('Skydive session mismatch');
+        if (active || receipt || event.session?.id !== id) throw Error('Prnv session mismatch');
         if (voice) {
           clearTimeout(timeout);
           active = true;
@@ -180,7 +180,7 @@ export function typedSession({instruction, voice = false, send, ready, close, co
           onStage?.(event.delivery !== 'inference_transport' ? 'otherDelivery'
             : results.has(event.client_event_id) ? 'resultWithSubmission'
             : receipt ? 'mismatchedReceipt' : 'unmatchedReceipt');
-          throw Error('Invalid Skydive input receipt');
+          throw Error('Invalid Prnv input receipt');
         }
         receipt.completion?.resolve();
         receipt = undefined;
@@ -192,7 +192,7 @@ export function typedSession({instruction, voice = false, send, ready, close, co
         return;
       }
       if (!active)
-        throw Error('Skydive instruction not accepted');
+        throw Error('Prnv instruction not accepted');
       if (event?.type === 'telemetry.frame') return;
       if (event?.type === 'computer.label.updated') {
         const label = event.label?.text ?? event.label ?? event.text;
@@ -203,11 +203,11 @@ export function typedSession({instruction, voice = false, send, ready, close, co
       if (event?.type === 'tool.call') {
         // Like the Mac client, declare no local tools. Only the parent Codex turn owns MCP.
         sendResult({type:'tool.result.submit', call_id:identifier(event.call_id, 'call'),
-          status:'failed', output:'Tool not declared by Skydive.'});
+          status:'failed', output:'Tool not declared by Prnv.'});
         return;
       }
       if (!['computer.commands','computer.safety.started','computer.safety.finished'].includes(event?.type))
-        throw Error('Unsupported Skydive event');
+        throw Error('Unsupported Prnv event');
       await commands(event, (result, terminal) => {
         if (ended) return;
         if (result.status === 'skipped') onStage?.('skipped');

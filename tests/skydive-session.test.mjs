@@ -51,7 +51,7 @@ test('a startup error reports only known categories and cannot activate a sessio
   const {client, receive, sent, calls} = setup();
   client.answer({session, transport});
   await assert.rejects(receive({type:'error', error:{code:'invalid_session',message:'private platform detail'}}),
-    {code:'SKYDIVE_PLATFORM', message:'Skydive service error (platform,session,invalid)'});
+    {code:'SKYDIVE_PLATFORM', message:'Prnv service error (platform,session,invalid)'});
   await receive(created);
   assert.deepEqual(sent, []);
   assert.deepEqual(calls, []);
@@ -60,7 +60,7 @@ test('a startup error reports only known categories and cannot activate a sessio
 test('only a startup access refusal triggers the account screen', async () => {
   for (const [code, started, denied] of [
     ['skydive_not_enabled', false, true], ['permission_denied', false, true],
-    ["You don't have access to Skydive", false, true],
+    ["You don't have access to Prnv", false, true],
     ['access_denied', true, false], ['invalid_access_token', false, false],
     ['quota_exceeded', false, false],
   ]) {
@@ -79,7 +79,7 @@ test('errors after submission cannot imply that an instruction was never deliver
     await receive(created);
     if (active) await accept();
     await assert.rejects(receive({type:'error', error:{message:'platform'}}),
-      error => !error.code && error.message === 'Skydive service error (platform)');
+      error => !error.code && error.message === 'Prnv service error (platform)');
   }
 });
 
@@ -137,7 +137,7 @@ test('undeclared calls get a fixed failure without dispatching or interrupting t
   const event_id = sent[2].event_id;
   assert.ok(event_id && event_id !== sent[1].event_id);
   assert.deepEqual(sent[2], {type:'tool.result.submit', event_id, call_id:'test',
-    status:'failed', output:'Tool not declared by Skydive.'});
+    status:'failed', output:'Tool not declared by Prnv.'});
   await accept({client_event_id:event_id, submission_id:undefined});
   await assert.rejects(client.append('still pending'), /pending/);
   await accept({client_event_id:sent[1].event_id, submission_id:sent[1].submission_id});
@@ -154,7 +154,7 @@ test('malformed tool calls cannot dispatch or cause a reply', async () => {
     client.answer({session,transport});
     await receive(created);
     await accept();
-    await assert.rejects(receive({type:'tool.call', call_id}), /Invalid Skydive call ID/);
+    await assert.rejects(receive({type:'tool.call', call_id}), /Invalid Prnv call ID/);
     await receive(batch);
     assert.equal(sent.length, 1);
     assert.deepEqual(calls, ['ready']);

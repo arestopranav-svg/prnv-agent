@@ -2,14 +2,14 @@ import {typedSession} from '../kernel/runtime/skydive/session.mjs';
 import {test} from 'node:test';
 import timing from '../kernel/runtime/skydive/timing.json' with {type:'json'};
 import assert from 'node:assert/strict';
-import {openSkydive} from '../kernel/runtime/skydive/android.mjs';
+import {openPrnv} from '../kernel/runtime/skydive/android.mjs';
 import {desktopInk} from '../kernel/runtime/skydive/commands.mjs';
 
 const frame = frame_id => ({frame_id, width:540, height:1212, mimeType:'image/jpeg', data:'AQ=='});
 async function setup(overrides = {}, retainDisplay = false, onLabel) {
   const calls = [];
   let count = 0;
-  const stream = await openSkydive('example', async (method, request, session) => {
+  const stream = await openPrnv('example', async (method, request, session) => {
     const op = request.method ?? method;
     calls.push({op, session, params:request.params});
     if (overrides[op]) return overrides[op]();
@@ -1536,7 +1536,7 @@ test('stream authority stays on its original task and thread through Stop', asyn
     if (request.method === 'skydive_open') return {app:'fixture',stream_id:'lease'};
     if (request.method === 'skydive_frame') return frame(1);
   };
-  const stream = await openSkydive('fixture',call,undefined,task);
+  const stream = await openPrnv('fixture',call,undefined,task);
   task.sessionId = task.threadId = 'unrelated';
   await stream.next();
   await stream.execute({command_id:1,frame_id:1,command:'key Tab'});
@@ -1545,7 +1545,7 @@ test('stream authority stays on its original task and thread through Stop', asyn
     ['skydive_open','task','child',undefined],['skydive_frame','task','child','lease'],
     ['press_key','task','child','lease'],['skydive_stop','task','child','lease'],
   ]);
-  await assert.rejects(openSkydive('fixture',call,undefined,{}), /requires a task/);
+  await assert.rejects(openPrnv('fixture',call,undefined,{}), /requires a task/);
   assert.equal(calls.length, 4);
 });
 
@@ -1559,7 +1559,7 @@ test('abort racing the opening reply closes only the newly granted stream', asyn
     }
     assert.equal(request.params.stream_id,'late');
   };
-  await assert.rejects(openSkydive('fixture',call,stop.signal,{sessionId:'task'}), /abort/i);
+  await assert.rejects(openPrnv('fixture',call,stop.signal,{sessionId:'task'}), /abort/i);
   assert.deepEqual(calls,['skydive_open','skydive_stop']);
 });
 

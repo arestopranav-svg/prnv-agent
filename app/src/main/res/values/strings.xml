@@ -1,48 +1,48 @@
 <resources xmlns:tools="http://schemas.android.com/tools">
-    <string name="app_name" translatable="false">Joyride</string>
-    <string name="skydive_access_title">Skydive isn\'t available on your account</string>
-    <string name="skydive_access_detail">Skydive is available with ChatGPT Pro in supported regions outside the EU, Switzerland and the UK. <a href="https://openai.com/index/meet-skydive/">Learn&#160;more</a></string>
+    <string name="app_name" translatable="false">PRNV Agent</string>
+    <string name="skydive_access_title">Prnv isn\'t available on your account</string>
+    <string name="skydive_access_detail">Add your Gemini API key in settings.</string>
     <string name="switch_account">Switch account or workspace</string>
-    <string name="controls_name">Joyride Controls</string>
-    <string name="controls_wait">Connecting to Joyride Controls…</string>
-    <string name="controls_timeout">Joyride Controls didn’t connect. Tap Start to try again.</string>
-    <string name="controls_hint">Tap %1$s.\nBlocked? Return to Joyride.</string>
-    <string name="home_credit">An experiment by <a href="https://x.com/fundotinc">fun.inc</a>\nNot affiliated with OpenAI</string>
+    <string name="controls_name">PRNV Agent Controls</string>
+    <string name="controls_wait">Connecting to PRNV Agent Controls…</string>
+    <string name="controls_timeout">PRNV Agent Controls didn’t connect. Tap Start to try again.</string>
+    <string name="controls_hint">Tap %1$s.\nBlocked? Return to PRNV Agent.</string>
+    <string name="home_credit">PRNV personal agent</string>
     <string name="more_options">More options</string>
     <string name="replay_setup">Replay setup</string>
     <string name="sign_out">Sign out</string>
-    <string name="widget_name">Start Joyride</string>
-    <string name="widget_description">Start a voice session with Joy.</string>
+    <string name="widget_name">Start PRNV Agent</string>
+    <string name="widget_description">Start a voice session with Anisha.</string>
     <string name="add_widget">Add Widget to Home</string>
     <string name="add_tile">Add to Quick Settings</string>
     <string name="tile_active">Active</string>
     <string name="tile_inactive">Inactive</string>
-    <string name="tile_already_added">Joyride is already in Quick Settings.</string>
-    <string name="manual_tile">Open Quick Settings, tap Edit, and add Joyride.</string>
-    <string name="manual_widget">Touch and hold an empty spot on your Home screen, then choose Widgets → Joyride → Start Joyride.</string>
+    <string name="tile_already_added">PRNV Agent is already in Quick Settings.</string>
+    <string name="manual_tile">Open Quick Settings, tap Edit, and add PRNV Agent.</string>
+    <string name="manual_widget">Touch and hold an empty spot on your Home screen, then choose Widgets → PRNV Agent → Start PRNV Agent.</string>
     <!-- The animation paints each dot independently. -->
     <string name="connecting" tools:ignore="TypographyEllipsis">Connecting...</string>
     <string name="listening">Listening</string>
-    <string name="voice_greeting">"Let's ride!"</string>
+    <string name="voice_greeting">"Bolo bbe"</string>
     <string name="working">Working</string>
-    <string name="access">During a session, Joyride reads the focused window, taps, swipes and edits text on your behalf. Screen sharing starts separately. Return to Joyride and tap Stop to end control.</string>
-    <string name="meet_joy">Open the foil pouch to meet Joy</string>
-    <string name="greeting">"Hi, I'm Joy."</string>
-    <string name="sharing_notice">While in use, Joyride shares microphone and screen input with ChatGPT.</string>
-    <string name="enable_controls">Turn on %1$s to let Joy use any apps you have installed.</string>
-    <string name="access_help_title">Did Android block Joyride?</string>
+    <string name="access">During a session, PRNV Agent reads the focused window, taps, swipes and edits text on your behalf. Screen sharing starts separately. Return to PRNV Agent and tap Stop to end control.</string>
+    <string name="meet_joy">Open the foil pouch to meet Anisha</string>
+    <string name="greeting">"Hi, I'm Anisha."</string>
+    <string name="sharing_notice">While in use, PRNV Agent shares microphone and screen input with Gemini.</string>
+    <string name="enable_controls">Turn on %1$s to let Anisha use any apps you have installed.</string>
+    <string name="access_help_title">Did Android block PRNV Agent?</string>
     <string name="access_help">In App info, tap ⋮ and choose\n<b>Allow restricted settings</b>.</string>
     <string name="open_app_info">Open App info</string>
     <string name="retry_title">Back to Accessibility</string>
     <string name="retry_help">Tap <b>^1</b>, then turn on\n<b>Use ^1</b>.</string>
     <string name="still_blocked">Still blocked?</string>
     <string name="open_accessibility">Open Accessibility</string>
-    <string name="start_voice">Start Joyride with voice</string>
-    <string name="stop_session">Stop Joyride</string>
-    <string name="session_active">Joyride is active</string>
+    <string name="start_voice">Start PRNV Agent with voice</string>
+    <string name="stop_session">Stop PRNV Agent</string>
+    <string name="session_active">PRNV Agent is active</string>
     <string name="sign_in_channel">Sign-in</string>
-    <string name="signing_in">Signing in to ChatGPT…</string>
-    <string name="return_to_finish">Return to Joyride to finish signing in. You can close this tab.</string>
-    <string name="login_cancelled">Sign-in didn’t complete. Return to Joyride to try again.</string>
+    <string name="signing_in">Signing in to Gemini…</string>
+    <string name="return_to_finish">Return to PRNV Agent to finish signing in. You can close this tab.</string>
+    <string name="login_cancelled">Sign-in didn’t complete. Return to PRNV Agent to try again.</string>
     <string name="pill_timeout">Max session length hit</string>
 </resources>

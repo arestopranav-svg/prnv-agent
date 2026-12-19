@@ -43,7 +43,7 @@ let voice, ink;
 async function start(config) {
   ink = config.ink === true;
   voice = config.task === '';
-  stream = await openSkydive('phone', call, undefined, {sessionId:randomUUID()}, finish);
+  stream = await openPrnv('phone', call, undefined, {sessionId:randomUUID()}, finish);
   session = typedSession({
     voice, instruction:voice ? undefined : config.task,
     send:event => sendMessage(JSON.stringify(event)), ready:activate, close:finish,

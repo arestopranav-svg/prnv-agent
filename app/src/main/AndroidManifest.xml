@@ -37,9 +37,9 @@
         </service>
         <service android:name=".SignInService" android:exported="false"
             android:foregroundServiceType="shortService"/>
-        <service android:name=".skydive.SkydiveForeground" android:exported="false"
+        <service android:name=".core.PrnvForeground" android:exported="false"
             android:foregroundServiceType="mediaProjection|microphone"/>
-        <service android:name=".skydive.SkydiveWindows" android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE"
+        <service android:name=".core.PrnvWindows" android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE"
             android:exported="true" android:label="@string/controls_name">
             <intent-filter><action android:name="android.accessibilityservice.AccessibilityService"/></intent-filter>
             <meta-data android:name="android.accessibilityservice" android:resource="@xml/accessibility"/>

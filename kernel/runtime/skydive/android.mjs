@@ -41,7 +41,7 @@ function action(command, cursor, frame, wheel) {
     const x = start(cursor.x, dx, frame.width), y = start(cursor.y, dy, frame.height);
     return {method:'drag', params:{from_x:x, from_y:y, to_x:x+dx, to_y:y+dy}};
   }
-  throw new InvalidCommand('Unsupported Skydive command');
+  throw new InvalidCommand('Unsupported Prnv command');
 }
 
 // Supplied by the local task owner, never from the signaling or command
@@ -49,7 +49,7 @@ function action(command, cursor, frame, wheel) {
 export function skydiveTask(task) {
   const {sessionId, threadId = sessionId} = task ?? {};
   for (const id of [sessionId, threadId]) {
-    if (typeof id !== 'string' || !id.trim() || id.length > 512) throw Error('Skydive requires a task and thread');
+    if (typeof id !== 'string' || !id.trim() || id.length > 512) throw Error('Prnv requires a task and thread');
   }
   return Object.freeze({sessionId, threadId});
 }
@@ -66,7 +66,7 @@ export async function observeWindow(observe, signal) {
   }
 }
 
-export async function openSkydive(app, call, signal, task, onFailure, retainDisplay = false, onLabel) {
+export async function openPrnv(app, call, signal, task, onFailure, retainDisplay = false, onLabel) {
   if (typeof app !== 'string' || !app.trim()) throw Error('App required');
   const {sessionId, threadId} = skydiveTask(task);
   const rpc = (method, params) => call('cua.call', {method, params:{...params, app}}, sessionId, threadId);
@@ -394,7 +394,7 @@ export async function openSkydive(app, call, signal, task, onFailure, retainDisp
         pictures.clear();
         inputEpoch++;
       }
-      console.error('Skydive rejected command:', kind, reason);
+      console.error('Prnv rejected command:', kind, reason);
       events.interrupt();
       return {invalid:true};
     }

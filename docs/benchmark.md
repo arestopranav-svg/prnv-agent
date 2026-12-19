@@ -8,7 +8,7 @@ To repeat the scrolling benchmark on a dedicated test phone, set `ANDROID_SERIAL
 ./gradlew :app:assembleDebug :app:assembleDebugAndroidTest
 adb install -r app/build/outputs/apk/debug/app-debug.apk
 adb install -r app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
-adb shell am instrument -w -e class inc.fun.joyride.skydive.LoopbackTest -e motion 30,15,30,15,30 inc.fun.joyride.debug.test/androidx.test.runner.AndroidJUnitRunner
+adb shell am instrument -w -e class com.prnv.agent.core.LoopbackTest -e motion 30,15,30,15,30 com.prnv.agent.debug.test/androidx.test.runner.AndroidJUnitRunner
 adb logcat -d -s SkyMotion:I
 ```
 
