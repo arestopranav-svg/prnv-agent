@@ -504,6 +504,9 @@ internal class HomeView(
     private val statusLine = TextView(context).apply {
         textSize = 14f
         setTextColor(ink)
+        maxLines = Int.MAX_VALUE
+        ellipsize = null
+        setTextIsSelectable(true)
         setLineSpacing(context.dp(2).toFloat(), 1f)
         accessibilityLiveRegion = ACCESSIBILITY_LIVE_REGION_POLITE
         setPadding(context.dp(14), context.dp(12), context.dp(14), context.dp(12))
@@ -512,6 +515,27 @@ internal class HomeView(
             setColor(surface)
             setStroke(context.dp(1), strokeColor)
         }
+    }
+
+    private val reportLabel = sectionLabel(R.string.report_label).apply {
+        visibility = GONE
+    }
+
+    private val reportView = TextView(context).apply {
+        textSize = 14f
+        setTextColor(ink)
+        maxLines = Int.MAX_VALUE
+        ellipsize = null
+        setTextIsSelectable(true)
+        setLineSpacing(context.dp(3).toFloat(), 1f)
+        accessibilityLiveRegion = ACCESSIBILITY_LIVE_REGION_POLITE
+        setPadding(context.dp(14), context.dp(12), context.dp(14), context.dp(12))
+        background = GradientDrawable().apply {
+            cornerRadius = context.dp(14).toFloat()
+            setColor(surface)
+            setStroke(context.dp(1), accentBlue)
+        }
+        visibility = GONE
     }
 
     private val widgetOffer = TextView(context).apply {
@@ -641,6 +665,16 @@ internal class HomeView(
         )
 
         addView(
+            reportLabel,
+            LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(14) }
+        )
+
+        addView(
+            reportView,
+            LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(6) }
+        )
+
+        addView(
             widgetOffer,
             LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(8) }
         )
@@ -696,6 +730,7 @@ internal class HomeView(
         pending: Boolean,
         controlsEnabled: Boolean,
         message: String,
+        finalReport: String = "",
         addWidget: (() -> Unit)? = null
     ) {
         val busy = live || pending
@@ -715,6 +750,15 @@ internal class HomeView(
         }
 
         statusLine.text = message.ifBlank { context.getString(R.string.status_idle) }
+        if (finalReport.isNotBlank()) {
+            reportLabel.visibility = VISIBLE
+            reportView.text = finalReport
+            reportView.visibility = VISIBLE
+        } else {
+            reportLabel.visibility = GONE
+            reportView.text = ""
+            reportView.visibility = GONE
+        }
         if (addWidget != null && !busy) {
             widgetOffer.visibility = VISIBLE
             widgetOffer.setOnClickListener { addWidget() }

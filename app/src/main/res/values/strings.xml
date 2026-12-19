@@ -38,7 +38,7 @@
     <string name="api_key_label">Gemini API key</string>
     <string name="api_key_hint">Paste your key (stored privately)</string>
     <string name="model_label">Model</string>
-    <string name="model_hint">gemini-2.5-flash</string>
+    <string name="model_hint">gemini-3.5-flash-lite</string>
     <string name="start_agent">Start</string>
     <string name="stop_agent">Stop</string>
     <string name="stop_session">Stop PRNV Agent</string>
@@ -50,7 +50,7 @@
     <string name="status_stopped">Stopped.</string>
     <string name="status_ask_prefix">Paused for confirmation: %1$s</string>
     <string name="status_done_prefix">Done: %1$s</string>
-    <string name="status_max_steps">Reached max 15 steps without finishing.</string>
+    <string name="status_max_steps">Reached max 30 steps without finishing.</string>
     <string name="error_no_command">Enter a command first.</string>
     <string name="error_no_key">Enter your Gemini API key first.</string>
     <string name="error_no_model">Enter a Gemini model name first.</string>
@@ -58,6 +58,9 @@
     <string name="error_wrong_key">Gemini rejected the API key. Check your key and try again.</string>
     <string name="error_no_internet">No internet connection. Check your network and try again.</string>
     <string name="error_quota">Gemini quota or rate limit exceeded (HTTP 429).</string>
+    <string name="error_daily_quota">Daily quota reached</string>
+    <string name="error_model_unavailable">Model not available. Change the model field, for example gemini-3.5-flash-lite</string>
+    <string name="report_label">Report</string>
     <string name="error_screenshot">Could not take a screenshot. Make sure screen is unlocked and Accessibility is on.</string>
     <string name="error_screen_locked">Screen is locked. Unlock your phone and try again.</string>
     <string name="error_sensitive_field">Refused to type into a password or OTP field.</string>

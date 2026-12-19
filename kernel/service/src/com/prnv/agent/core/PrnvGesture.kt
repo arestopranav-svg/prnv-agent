@@ -12,11 +12,10 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlin.coroutines.resume
 import kotlin.math.roundToInt
 
-/** Converts 0-1000 screenshot-relative coordinates to real pixels and dispatches gestures. */
+/** Converts 0-1000 screenshot-relative coordinates or exact pixel centers and dispatches gestures. */
 internal class PrnvGesture(
     private val ax: PrnvWindows,
-    private val screen: Rect,
-    private val overlay: PrnvOverlays
+    private val screen: Rect
 ) {
     private val main = Handler(Looper.getMainLooper())
 
@@ -30,19 +29,35 @@ internal class PrnvGesture(
         return px to py
     }
 
-    suspend fun tapNormalized(normX: Int, normY: Int): Boolean {
-        val (px, py) = toScreenPixels(normX, normY)
-        overlay.point(px.toFloat(), py.toFloat(), press = true)
-        val path = Path().apply { moveTo(px.toFloat(), py.toFloat()) }
+    suspend fun tapPixels(px: Int, py: Int): Boolean {
+        val cx = px.coerceIn(screen.left, (screen.right - 1).coerceAtLeast(screen.left))
+        val cy = py.coerceIn(screen.top, (screen.bottom - 1).coerceAtLeast(screen.top))
+        val path = Path().apply { moveTo(cx.toFloat(), cy.toFloat()) }
         return dispatch(StrokeDescription(path, 0, TAP_DURATION_MS))
     }
 
+    suspend fun tapNormalized(normX: Int, normY: Int): Boolean {
+        val (px, py) = toScreenPixels(normX, normY)
+        return tapPixels(px, py)
+    }
+
+    fun clampSwipeCoordX(normX: Int): Int =
+        normX.coerceIn(AgentConstants.SWIPE_SAFE_MIN_X, AgentConstants.SWIPE_SAFE_MAX_X)
+
+    fun clampSwipeCoordY(normY: Int): Int =
+        normY.coerceIn(AgentConstants.SWIPE_SAFE_MIN_Y, AgentConstants.SWIPE_SAFE_MAX_Y)
+
     suspend fun swipeNormalized(normX1: Int, normY1: Int, normX2: Int, normY2: Int): Boolean {
-        val (x1, y1) = toScreenPixels(normX1, normY1)
-        val (x2, y2) = toScreenPixels(normX2, normY2)
+        val sx1 = clampSwipeCoordX(normX1)
+        val sy1 = clampSwipeCoordY(normY1)
+        val sx2 = clampSwipeCoordX(normX2)
+        val sy2 = clampSwipeCoordY(normY2)
+        val (x1, y1) = toScreenPixels(sx1, sy1)
+        val (x2, y2) = toScreenPixels(sx2, sy2)
         if (x1 == x2 && y1 == y2) return false
-        overlay.point(x1.toFloat(), y1.toFloat(), press = true)
-        overlay.point(x2.toFloat(), y2.toFloat(), press = false, travelMs = SWIPE_DURATION_MS)
+        if (sx1 != normX1 || sy1 != normY1 || sx2 != normX2 || sy2 != normY2) {
+            Log.i(AgentConstants.LOG_TAG, "swipe_clamped safe_zone")
+        }
         val path = Path().apply {
             moveTo(x1.toFloat(), y1.toFloat())
             lineTo(x2.toFloat(), y2.toFloat())
@@ -64,14 +79,13 @@ internal class PrnvGesture(
         val accepted = try {
             ax.dispatchGesture(gesture, callback, main)
         } catch (e: RuntimeException) {
-            Log.w(TAG, "Touch dispatch failed", e)
+            Log.w(AgentConstants.LOG_TAG, "Touch dispatch failed", e)
             false
         }
         if (!accepted && cont.isActive) cont.resume(false)
     }
 
     private companion object {
-        const val TAG = "PRNVAgent"
         const val TAP_DURATION_MS = 45L
         const val SWIPE_DURATION_MS = 260L
     }

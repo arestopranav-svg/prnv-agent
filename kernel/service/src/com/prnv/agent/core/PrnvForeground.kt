@@ -36,20 +36,19 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 
-/** Runs the user-initiated 15-step screenshot -> Gemini -> safety -> single-action loop. */
+/** Runs the Phase 3 agent loop through GeminiGate with edge controls, batching, send verify, and safety confirmations. */
 class PrnvForeground : Service() {
     companion object {
         const val ACTION_STOP = "com.prnv.agent.STOP"
         const val EXTRA_COMMAND = "command"
         private const val CHANNEL_ID = "agent_session"
         private const val NOTIFICATION_ID = 1
-        private const val MAX_STEPS = 15
-        private const val STEP_DELAY_MS = 800L
-        private const val START_SETTLE_MS = 600L
-        private const val ANNOUNCEMENT_MS = 2_400L
-        private const val TAG = "PRNVAgent"
+
+        private val readTaskRegex = Regex(
+            pattern = """\b(find|read|check|show|tell|what|who|how\s+many|list|report|batao|btao|dikhao|dekh|padh|score|result|price|latest|top|name|caption|status)\b""",
+            option = RegexOption.IGNORE_CASE
+        )
 
         private val current = MutableStateFlow<PrnvForeground?>(null)
         val session = current.asStateFlow()
@@ -58,21 +57,24 @@ class PrnvForeground : Service() {
 
     private val main = Handler(Looper.getMainLooper())
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
-    private val gemini = GeminiClient()
+    private val gate = GeminiGate()
     private var loopJob: Job? = null
     private lateinit var ax: PrnvWindows
     private lateinit var screen: Rect
+    private lateinit var config: AgentConfig
+    private lateinit var appCache: AppLauncherCache
     private var controls: PrnvOverlays? = null
+    private var edgeControls: AgentEdgeControls? = null
     private var gesture: PrnvGesture? = null
     private var ending = false
+    private var receiverRegistered = false
+    private var lastTypedText = ""
 
     private val locked = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             end(getString(R.string.error_screen_locked), showToast = true)
         }
     }
-
-    private var receiverRegistered = false
 
     override fun onBind(intent: Intent?) = null
 
@@ -89,7 +91,7 @@ class PrnvForeground : Service() {
             failEarly(getString(R.string.error_access_off))
             return START_NOT_STICKY
         }
-        val config = AgentConfig(this)
+        config = AgentConfig(this)
         val command = intent?.getStringExtra(EXTRA_COMMAND)?.trim().takeUnless { it.isNullOrEmpty() }
             ?: config.lastCommand.trim()
         val apiKey = config.apiKey
@@ -106,24 +108,35 @@ class PrnvForeground : Service() {
         ax = access
         ax.dismissEndAlert()
         ensureChannel()
-        val note = buildNotification(getString(R.string.status_starting))
-        startForeground(NOTIFICATION_ID, note, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+        startForeground(NOTIFICATION_ID, buildNotification(getString(R.string.status_starting)), ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
         current.value = this
         ending = false
+        lastTypedText = ""
         registerReceiver(locked, IntentFilter(Intent.ACTION_SCREEN_OFF), RECEIVER_NOT_EXPORTED)
         receiverRegistered = true
 
         try {
             screen = Rect(ax.getSystemService(WindowManager::class.java)!!.maximumWindowMetrics.bounds)
-            controls = PrnvOverlays(ax, ANNOUNCEMENT_MS).also {
+            controls = PrnvOverlays(ax, AgentConstants.ANNOUNCEMENT_MS).also {
                 it.connected(voice = false)
                 it.targetChanged(true)
             }
-            gesture = PrnvGesture(ax, screen, controls!!)
+            edgeControls = AgentEdgeControls(
+                ax = ax,
+                initialEdgeSide = config.overlayEdgeSide,
+                initialYFraction = config.overlayYFraction,
+                onStopRequested = { end(getString(R.string.status_stopped)) },
+                onPositionSaved = { side, yFrac ->
+                    config.overlayEdgeSide = side
+                    config.overlayYFraction = yFrac
+                }
+            )
+            gesture = PrnvGesture(ax, screen)
+            appCache = AppLauncherCache(packageManager).also { it.warmUp() }
             MainActivity.update(getString(R.string.status_starting))
             StartWidget.refresh(this)
         } catch (e: RuntimeException) {
-            Log.w(TAG, "Failed to initialize overlay", e)
+            Log.w(AgentConstants.LOG_TAG, "Overlay init error: ${e.javaClass.simpleName}")
             end("Could not start overlay: ${e.javaClass.simpleName}", showToast = true)
             return START_NOT_STICKY
         }
@@ -174,27 +187,21 @@ class PrnvForeground : Service() {
         return Notification.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.notification_cursor)
             .setContentTitle(getString(R.string.session_active))
-            .setContentText(statusText)
+            .setContentText(statusText.take(120))
             .setContentIntent(openIntent)
-            .addAction(
-                Notification.Action.Builder(
-                    null,
-                    getString(R.string.stop_agent),
-                    stopIntent
-                ).build()
-            )
+            .addAction(Notification.Action.Builder(null, getString(R.string.stop_agent), stopIntent).build())
             .setOngoing(true)
             .build()
     }
 
-    private fun updateStatus(text: String) {
+    private fun updateStatus(text: String, dotColor: Int = 0xff459dff.toInt()) {
         MainActivity.update(text)
-        val manager = getSystemService(NotificationManager::class.java)
-        manager?.notify(NOTIFICATION_ID, buildNotification(text))
+        edgeControls?.setStatus(text, dotColor)
+        getSystemService(NotificationManager::class.java)?.notify(NOTIFICATION_ID, buildNotification(text))
     }
 
     fun onUserTouch() {
-        // Keep user informed; Stop remains available via notification or app button.
+        // User retains control; Stop remains available via edge bubble and notification.
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
@@ -204,172 +211,751 @@ class PrnvForeground : Service() {
         }
     }
 
+    private suspend fun <T> withOverlaysHidden(block: suspend () -> T): T {
+        controls?.setHiddenForCapture(true)
+        edgeControls?.setHiddenForCapture(true)
+        return try {
+            delay(AgentConstants.OVERLAY_HIDE_SETTLE_MS)
+            block()
+        } finally {
+            controls?.setHiddenForCapture(false)
+            edgeControls?.setHiddenForCapture(false)
+        }
+    }
+
     private suspend fun runLoop(command: String, apiKey: String, model: String) {
         val history = mutableListOf<String>()
+        val plainSteps = mutableListOf<String>()
+        val findings = mutableListOf<String>()
+        val problems = mutableListOf<String>()
+        var lastTreeHash: Int? = null
+        var modelRequestedScreenshot = false
+        var lastTree = PrnvWindows.TreeSnapshot("", "{\"pkg\":\"\",\"nodes\":[]}", "", emptyList(), 0, isSparse = true)
+        var lastScreenshot: String? = null
+
         try {
-            // Move off PRNV Agent so we never screenshot the API key field or tap Stop.
-            if (ax.rootInActiveWindow?.packageName?.toString() == packageName) {
-                ax.performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME)
-                delay(START_SETTLE_MS)
+            // Local fast path: pure "wait Xs" or "open <app>" commands skip Gemini entirely.
+            when (val fast = AppLauncherCache.parseFastCommand(command)) {
+                is AppLauncherCache.FastCommand.Wait -> {
+                    val sec = fast.seconds
+                    Log.i(AgentConstants.LOG_TAG, "fast_path=wait sec=$sec")
+                    GeminiGate.countdownDelay(sec * 1_000L) { secLeft ->
+                        updateStatus("Waiting ${secLeft}s", dotColor = 0xffffb74d.toInt())
+                    }
+                    addPlainStep(plainSteps, "Waited ${sec}s")
+                    finishWithReport(
+                        buildLocalReport("Waited ${sec} seconds.", findings, plainSteps, problems),
+                        "Waited ${sec}s"
+                    )
+                    return
+                }
+                is AppLauncherCache.FastCommand.OpenApp -> {
+                    Log.i(AgentConstants.LOG_TAG, "fast_path=open_app")
+                    if (ax.rootInActiveWindow?.packageName?.toString() == AgentConstants.OWN_PACKAGE) {
+                        ax.performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME)
+                        waitForPackageLeave(AgentConstants.OWN_PACKAGE, AgentConstants.TAP_TREE_POLL_MAX_MS)
+                    }
+                    val g = gesture ?: PrnvGesture(ax, screen)
+                    val openResult = openApp(fast.target, g)
+                    val entry = appCache.resolve(fast.target)
+                    val appName = entry?.label ?: fast.target
+                    if (openResult.startsWith("ok")) {
+                        addPlainStep(plainSteps, "Opened $appName")
+                        addFinding(findings, "$appName is now open.")
+                        finishWithReport(
+                            buildLocalReport("Opened $appName.", findings, plainSteps, problems),
+                            "Opened $appName"
+                        )
+                    } else {
+                        val err = "Could not open $appName ($openResult)."
+                        addProblem(problems, err)
+                        finishWithReport(
+                            buildLocalReport(err, findings, plainSteps, problems),
+                            "Could not open $appName"
+                        )
+                    }
+                    return
+                }
+                null -> Unit
             }
 
-            for (step in 1..MAX_STEPS) {
+            // Leave PRNV Agent so we never capture our own API key field or tap Stop.
+            if (ax.rootInActiveWindow?.packageName?.toString() == AgentConstants.OWN_PACKAGE) {
+                updateStatus("Going to Home screen…")
+                ax.performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME)
+                waitForPackageLeave(AgentConstants.OWN_PACKAGE, AgentConstants.TAP_TREE_POLL_MAX_MS)
+                delay(AgentConstants.START_SETTLE_MS)
+            }
+
+            for (step in 1..AgentConstants.MAX_STEPS) {
                 if (!serviceScope.isActive || active !== this) return
                 screen.set(ax.getSystemService(WindowManager::class.java)!!.maximumWindowMetrics.bounds)
 
-                updateStatus("Step $step/$MAX_STEPS: capturing screen…")
-                val shot = ax.captureScreenshotBase64(maxWidth = 720, quality = 70)
-                if (shot is PrnvWindows.ScreenshotOutcome.Error) {
-                    end(shot.message, showToast = true)
-                    return
-                }
-                val okShot = shot as PrnvWindows.ScreenshotOutcome.Ok
-                val tree = ax.dumpTreeSummary(maxNodes = 120)
+                val tree = ax.dumpTreeSummary()
+                lastTree = tree
+                val treeUnchanged = lastTreeHash != null && tree.treeHash == lastTreeHash
+                val needShot = tree.isSparse || modelRequestedScreenshot || treeUnchanged
+                modelRequestedScreenshot = false
 
-                updateStatus("Step $step/$MAX_STEPS: asking $model…")
-                val outcome = withContext(Dispatchers.IO) {
-                    gemini.nextAction(
-                        apiKey = apiKey,
-                        model = model,
-                        command = command,
-                        screenshotBase64 = okShot.base64Jpeg,
-                        treeSummary = tree.summaryJson,
-                        previousActions = history,
-                        step = step,
-                        maxSteps = MAX_STEPS
-                    )
+                var screenshotBase64: String? = null
+                if (needShot) {
+                    updateStatus("Step $step/${AgentConstants.MAX_STEPS}: capturing screen…")
+                    val shot = withOverlaysHidden {
+                        ax.captureScreenshotBase64(
+                            maxDim = AgentConstants.SCREENSHOT_MAX_DIM,
+                            quality = AgentConstants.SCREENSHOT_QUALITY
+                        )
+                    }
+                    when (shot) {
+                        is PrnvWindows.ScreenshotOutcome.Ok -> {
+                            screenshotBase64 = shot.base64Jpeg
+                            lastScreenshot = shot.base64Jpeg
+                            if (shot.isMostlyBlack) {
+                                addProblem(problems, "Android blocked screenshot (secure/black window).")
+                                addFinding(findings, "Current screen produced a black/secure screenshot.")
+                            }
+                        }
+                        is PrnvWindows.ScreenshotOutcome.Error -> {
+                            addProblem(problems, shot.message)
+                            Log.i(AgentConstants.LOG_TAG, "step=$step screenshot error")
+                            // Continue with tree if tree is usable; otherwise stop honestly.
+                            if (tree.isSparse) {
+                                val report = buildLocalReport(
+                                    result = "Could not observe screen.",
+                                    findings = findings,
+                                    plainSteps = plainSteps,
+                                    problems = problems
+                                )
+                                finishWithReport(report, "Screenshot failed")
+                                return
+                            }
+                        }
+                    }
+                }
+
+                lastTreeHash = tree.treeHash
+                val modeTag = if (screenshotBase64 != null) "tree+image" else "tree"
+                Log.i(AgentConstants.LOG_TAG, "step=$step call mode=$modeTag nodes=${tree.nodes.size}")
+                updateStatus("Step $step/${AgentConstants.MAX_STEPS}: thinking ($modeTag)…")
+
+                val outcome = gate.callTurn(
+                    apiKey = apiKey,
+                    model = model,
+                    command = command,
+                    screenshotBase64 = screenshotBase64,
+                    treeSummary = tree.summaryJson,
+                    previousActions = history.takeLast(AgentConstants.MAX_HISTORY_ITEMS),
+                    findings = findings,
+                    step = step,
+                    maxSteps = AgentConstants.MAX_STEPS
+                ) { waitStatus ->
+                    updateStatus(waitStatus, dotColor = 0xffffb74d.toInt())
                 }
 
                 if (!serviceScope.isActive || active !== this) return
 
                 when (outcome) {
                     is GeminiClient.Outcome.Error -> {
-                        val prefix = when (outcome.kind) {
+                        val errMsg = when (outcome.kind) {
+                            GeminiClient.ErrorKind.QUOTA_DAILY -> getString(R.string.error_daily_quota)
+                            GeminiClient.ErrorKind.MODEL_NOT_FOUND -> getString(R.string.error_model_unavailable)
                             GeminiClient.ErrorKind.NO_KEY -> getString(R.string.error_no_key)
-                            GeminiClient.ErrorKind.WRONG_KEY -> getString(R.string.error_wrong_key)
-                            GeminiClient.ErrorKind.QUOTA -> getString(R.string.error_quota)
-                            GeminiClient.ErrorKind.NO_INTERNET -> getString(R.string.error_no_internet)
+                            GeminiClient.ErrorKind.WRONG_KEY -> "${getString(R.string.error_wrong_key)} (${outcome.message})"
+                            GeminiClient.ErrorKind.NO_INTERNET -> "${getString(R.string.error_no_internet)} (${outcome.message})"
                             else -> outcome.message
                         }
-                        val full = if (prefix == outcome.message) prefix else "$prefix (${outcome.message})"
-                        end(full, showToast = true)
+                        addProblem(problems, errMsg)
+                        val report = buildLocalReport(
+                            result = errMsg,
+                            findings = findings,
+                            plainSteps = plainSteps,
+                            problems = problems
+                        )
+                        finishWithReport(report, errMsg)
                         return
                     }
+                    is GeminiClient.Outcome.ReportOk -> Unit
                     is GeminiClient.Outcome.Ok -> {
-                        val action = outcome.action
-                        if (action.type == "done") {
-                            val msg = getString(
-                                R.string.status_done_prefix,
-                                action.reason.ifBlank { "Task completed." }
-                            )
-                            end(msg, showToast = true, bringAppForward = true)
-                            return
-                        }
+                        val response = outcome.response
+                        response.findings.forEach { addFinding(findings, it) }
+                        if (response.needsScreenshot) modelRequestedScreenshot = true
 
-                        val targetLabel = resolveTargetLabel(action, tree)
-                        val safetyBlock = AgentSafety.checkAction(
-                            action = action,
-                            screenTextHint = tree.screenTextHint,
-                            currentPackage = tree.currentPackage,
-                            targetNodeLabel = targetLabel
+                        val actions = response.actions
+                        val expectedPkg = tree.currentPackage
+                        val shouldHideOnce = actions.any { it.type in setOf("tap", "swipe", "send") }
+
+                        val stopLoop = executeBatch(
+                            step = step,
+                            command = command,
+                            apiKey = apiKey,
+                            model = model,
+                            actions = actions,
+                            topReport = response.report,
+                            tree = tree,
+                            expectedPkg = expectedPkg,
+                            lastScreenshot = lastScreenshot,
+                            findings = findings,
+                            history = history,
+                            plainSteps = plainSteps,
+                            problems = problems,
+                            hideOnceForBatch = shouldHideOnce
                         )
-                        if (safetyBlock != null) {
-                            end(
-                                getString(R.string.status_ask_prefix, safetyBlock),
-                                showToast = true,
-                                bringAppForward = true
-                            )
-                            return
-                        }
-
-                        val label = action.reason.ifBlank { action.type }
-                        updateStatus("Step $step/$MAX_STEPS: $label")
-                        controls?.announce(label)
-
-                        val execResult = executeAction(action)
-                        history.add("${action.summary()} -> $execResult")
-                        if (execResult == "sensitive_blocked") {
-                            end(getString(R.string.error_sensitive_field), showToast = true, bringAppForward = true)
-                            return
-                        }
-
-                        delay(STEP_DELAY_MS)
+                        if (stopLoop) return
                     }
                 }
             }
 
-            end(getString(R.string.status_max_steps), showToast = true, bringAppForward = true)
+            addProblem(problems, getString(R.string.status_max_steps))
+            val maxStepsReport = maybeEnhanceReport(
+                apiKey = apiKey,
+                model = model,
+                command = command,
+                draft = buildLocalReport(
+                    result = getString(R.string.status_max_steps),
+                    findings = findings,
+                    plainSteps = plainSteps,
+                    problems = problems
+                ),
+                findings = findings,
+                plainSteps = plainSteps,
+                lastTree = lastTree,
+                lastScreenshot = lastScreenshot
+            )
+            finishWithReport(maxStepsReport, getString(R.string.status_max_steps))
         } catch (_: CancellationException) {
-            // Normal stop requested by user or system.
+            // Normal Stop requested by user or system.
         } catch (e: RuntimeException) {
-            Log.w(TAG, "Agent loop failed", e)
-            end("Agent error: ${e.message ?: e.javaClass.simpleName}", showToast = true)
+            Log.w(AgentConstants.LOG_TAG, "Loop error: ${e.javaClass.simpleName}")
+            addProblem(problems, "Agent error: ${e.message ?: e.javaClass.simpleName}")
+            val report = buildLocalReport(
+                result = "Stopped due to unexpected error.",
+                findings = findings,
+                plainSteps = plainSteps,
+                problems = problems
+            )
+            finishWithReport(report, "Agent error")
         }
     }
 
-    private fun resolveTargetLabel(action: GeminiClient.Action, tree: PrnvWindows.TreeSnapshot): String? {
-        return when (action.type) {
-            "tap" -> {
-                val mapper = gesture ?: return null
-                val (px, py) = mapper.toScreenPixels(action.x, action.y)
-                tree.findNodeAt(px, py)?.label()?.takeIf { it.isNotBlank() }
+    /** Executes up to 6 actions in one turn safely; returns true when the session has finished. */
+    private suspend fun executeBatch(
+        step: Int,
+        command: String,
+        apiKey: String,
+        model: String,
+        actions: List<GeminiClient.Action>,
+        topReport: String,
+        tree: PrnvWindows.TreeSnapshot,
+        expectedPkg: String,
+        lastScreenshot: String?,
+        findings: MutableList<String>,
+        history: MutableList<String>,
+        plainSteps: MutableList<String>,
+        problems: MutableList<String>,
+        hideOnceForBatch: Boolean
+    ): Boolean {
+        var overlaysHidden = false
+        try {
+            if (hideOnceForBatch) {
+                controls?.setHiddenForCapture(true)
+                edgeControls?.setHiddenForCapture(true)
+                overlaysHidden = true
+                delay(AgentConstants.OVERLAY_HIDE_SETTLE_MS)
             }
-            "type" -> {
-                val focused = ax.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: return null
-                listOfNotNull(focused.hintText, focused.contentDescription, focused.viewIdResourceName)
-                    .joinToString(" ")
-                    .takeIf { it.isNotBlank() }
+
+            for ((idx, action) in actions.withIndex()) {
+                if (!serviceScope.isActive || active !== this) return true
+
+                if (idx > 0) {
+                    val livePkg = ax.currentForegroundPackage()
+                    if (expectedPkg.isNotBlank() && livePkg.isNotBlank() && livePkg != expectedPkg) {
+                        Log.i(AgentConstants.LOG_TAG, "step=$step batch abort pkg_changed")
+                        history.add("batch_aborted(foreground_app_changed)")
+                        return false
+                    }
+                }
+
+                if (action.type == "done") {
+                    restoreOverlaysIfHidden(overlaysHidden)
+                    overlaysHidden = false
+                    val draft = topReport.ifBlank { action.reason }
+                    val finalReport = maybeEnhanceReport(
+                        apiKey = apiKey,
+                        model = model,
+                        command = command,
+                        draft = draft.ifBlank {
+                            buildLocalReport("Completed.", findings, plainSteps, problems)
+                        },
+                        findings = findings,
+                        plainSteps = plainSteps,
+                        lastTree = tree,
+                        lastScreenshot = lastScreenshot
+                    )
+                    finishWithReport(finalReport, "Task finished")
+                    return true
+                }
+
+                if (action.type == "wait") {
+                    restoreOverlaysIfHidden(overlaysHidden)
+                    overlaysHidden = false
+                    val clampedSec = action.waitSeconds.coerceIn(
+                        AgentConstants.WAIT_MIN_SECONDS,
+                        AgentConstants.WAIT_MAX_SECONDS
+                    )
+                    Log.i(AgentConstants.LOG_TAG, "step=$step wait reason=model_wait sec=$clampedSec")
+                    GeminiGate.countdownDelay(clampedSec * 1_000L) { secLeft ->
+                        updateStatus("Waiting ${secLeft}s", dotColor = 0xffffb74d.toInt())
+                    }
+                    history.add("${action.summary()} -> ok")
+                    addPlainStep(plainSteps, "Waited ${clampedSec}s")
+                    return false // Re-observe screen after waiting.
+                }
+
+                val targetNode = resolveTargetNode(action, tree)
+                val targetText = targetNode?.text
+                val targetDesc = targetNode?.desc
+                val confirm = AgentSafety.classifyAction(
+                    action = action,
+                    currentPackage = tree.currentPackage,
+                    targetNodeText = targetText,
+                    targetNodeDesc = targetDesc
+                )
+                if (confirm != null) {
+                    // Always restore overlays while waiting for confirmation so Yes/No/Stop work.
+                    restoreOverlaysIfHidden(overlaysHidden)
+                    overlaysHidden = false
+
+                    if (confirm.title.contains("blocked", ignoreCase = true)) {
+                        addProblem(problems, confirm.body)
+                        history.add("${action.summary()} -> sensitive_blocked")
+                        finishWithReport(
+                            buildLocalReport(confirm.body, findings, plainSteps, problems),
+                            confirm.body
+                        )
+                        return true
+                    }
+
+                    val approved = edgeControls?.requestConfirmation(
+                        title = confirm.title,
+                        body = confirm.body,
+                        onCountdownUpdate = { countdown ->
+                            getSystemService(NotificationManager::class.java)
+                                ?.notify(NOTIFICATION_ID, buildNotification("${confirm.title} ($countdown)"))
+                        }
+                    ) ?: false
+
+                    if (!approved) {
+                        val declinedMsg = "User declined or timed out: ${confirm.title}"
+                        history.add("${action.summary()} -> declined")
+                        addPlainStep(plainSteps, "Cancelled: ${confirm.title}")
+                        addProblem(problems, declinedMsg)
+                        finishWithReport(
+                            buildLocalReport(declinedMsg, findings, plainSteps, problems),
+                            "Action cancelled"
+                        )
+                        return true
+                    }
+                    // Hide again if executing a gesture/send right after confirmation.
+                    if (action.type in setOf("tap", "swipe", "send")) {
+                        controls?.setHiddenForCapture(true)
+                        edgeControls?.setHiddenForCapture(true)
+                        overlaysHidden = true
+                        delay(AgentConstants.OVERLAY_HIDE_SETTLE_MS)
+                    }
+                }
+
+                val liveLabel = describeAction(action, targetNode)
+                updateStatus(liveLabel)
+                Log.i(AgentConstants.LOG_TAG, "step=$step action=${action.type} batch=${idx + 1}/${actions.size}")
+                val result = executeSingleAction(action, targetNode, problems)
+                history.add("${action.summary()} -> $result")
+                if (result.startsWith("ok")) addPlainStep(plainSteps, liveLabel)
+
+                if (result == "sensitive_blocked") {
+                    restoreOverlaysIfHidden(overlaysHidden)
+                    overlaysHidden = false
+                    addProblem(problems, getString(R.string.error_sensitive_field))
+                    finishWithReport(
+                        buildLocalReport(getString(R.string.error_sensitive_field), findings, plainSteps, problems),
+                        getString(R.string.error_sensitive_field)
+                    )
+                    return true
+                }
+
+                val abortBatch = result.startsWith("target_not_found") ||
+                    result.startsWith("type_failed") ||
+                    result.startsWith("open_app_failed") ||
+                    result.startsWith("swipe_failed") ||
+                    action.type in setOf("open_app", "send", "back", "home")
+
+                if (abortBatch) {
+                    if (action.type in setOf("back", "home") && result.startsWith("ok")) {
+                        waitForTreeChange(tree.treeHash)
+                    }
+                    return false
+                }
+
+                if (idx < actions.lastIndex) {
+                    delay(AgentConstants.BATCH_ACTION_SETTLE_MS)
+                } else if (action.type in setOf("tap", "swipe")) {
+                    waitForTreeChange(tree.treeHash)
+                }
             }
-            else -> null
+        } finally {
+            restoreOverlaysIfHidden(overlaysHidden)
+        }
+        return false
+    }
+
+    private fun restoreOverlaysIfHidden(wasHidden: Boolean) {
+        if (wasHidden) {
+            controls?.setHiddenForCapture(false)
+            edgeControls?.setHiddenForCapture(false)
         }
     }
 
-    private suspend fun executeAction(action: GeminiClient.Action): String {
+    private fun resolveTargetNode(
+        action: GeminiClient.Action,
+        tree: PrnvWindows.TreeSnapshot
+    ): PrnvWindows.NodeSnapshot? {
+        if (action.type == "tap") {
+            if (action.index >= 0) {
+                tree.findNodeByIndex(action.index)?.let { return it }
+            }
+            val g = gesture ?: return null
+            if (action.x > 0 || action.y > 0) {
+                val (px, py) = g.toScreenPixels(action.x, action.y)
+                return tree.findNodeAt(px, py)
+            }
+        }
+        if (action.type == "type") {
+            val focused = ax.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: return null
+            return PrnvWindows.NodeSnapshot(
+                index = -1,
+                text = focused.hintText?.toString().orEmpty(),
+                desc = focused.contentDescription?.toString().orEmpty(),
+                viewId = focused.viewIdResourceName.orEmpty(),
+                className = focused.className?.toString().orEmpty(),
+                bounds = Rect(),
+                clickable = focused.isClickable,
+                editable = focused.isEditable,
+                checked = focused.isChecked,
+                sensitive = AgentSafety.isSensitiveNode(focused),
+                node = focused
+            )
+        }
+        return null
+    }
+
+    private suspend fun executeSingleAction(
+        action: GeminiClient.Action,
+        targetNode: PrnvWindows.NodeSnapshot?,
+        problems: MutableList<String>
+    ): String {
         val g = gesture ?: return "no_gesture"
         return when (action.type) {
-            "tap" -> if (g.tapNormalized(action.x, action.y)) "ok" else "tap_failed"
+            "tap" -> executeTap(action, targetNode, g)
             "swipe" -> if (g.swipeNormalized(action.x, action.y, action.x2, action.y2)) "ok" else "swipe_failed"
             "type" -> when (val r = PrnvEditor.typeText(ax, action.text)) {
-                PrnvEditor.TypeResult.Ok -> "ok"
+                PrnvEditor.TypeResult.Ok -> {
+                    lastTypedText = action.text
+                    "ok"
+                }
                 PrnvEditor.TypeResult.SensitiveField -> "sensitive_blocked"
                 is PrnvEditor.TypeResult.Failed -> "type_failed:${r.reason}"
             }
+            "send" -> executeSendWithVerification(action, g, problems)
             "back" -> if (ax.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK)) "ok" else "back_failed"
             "home" -> if (ax.performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME)) "ok" else "home_failed"
-            "open_app" -> openApp(action.pkg)
-            "wait" -> "ok"
+            "open_app" -> openApp(action.pkg, g)
             else -> "unknown"
         }
     }
 
-    private fun openApp(pkgOrName: String): String {
+    /** Tap priority: node ACTION_CLICK -> gesture at node center -> screenshot normalized coordinates. */
+    private suspend fun executeTap(
+        action: GeminiClient.Action,
+        targetNode: PrnvWindows.NodeSnapshot?,
+        g: PrnvGesture
+    ): String {
+        if (targetNode != null) {
+            if (ax.clickNode(targetNode)) return "ok:node_click"
+            if (g.tapPixels(targetNode.centerX, targetNode.centerY)) return "ok:node_center"
+        }
+        if (action.index >= 0 && action.x == 0 && action.y == 0) {
+            return "target_not_found:index_${action.index}"
+        }
+        return if (g.tapNormalized(action.x, action.y)) "ok:coords" else "tap_failed"
+    }
+
+    /** Dedicated send: ACTION_CLICK send button -> IME enter -> coordinates, verifying with fast polling. */
+    private suspend fun executeSendWithVerification(
+        action: GeminiClient.Action,
+        g: PrnvGesture,
+        problems: MutableList<String>
+    ): String {
+        val beforeText = ax.readFocusedInputText().orEmpty().ifBlank { lastTypedText }
+
+        // Method 1: Find & click Send button via Accessibility node.
+        if (ax.clickSendButton()) {
+            if (pollMessageSent(beforeText)) {
+                lastTypedText = ""
+                return "ok:send_button"
+            }
+        }
+
+        // Method 2: IME Enter / Send action.
+        if (ax.triggerImeEnter()) {
+            if (pollMessageSent(beforeText)) {
+                lastTypedText = ""
+                return "ok:ime_enter"
+            }
+        }
+
+        // Method 3: Fallback coordinates from model/screenshot.
+        if (action.x > 0 || action.y > 0) {
+            if (g.tapNormalized(action.x, action.y)) {
+                if (pollMessageSent(beforeText)) {
+                    lastTypedText = ""
+                    return "ok:send_coords"
+                }
+            }
+        }
+
+        addProblem(problems, "could not confirm that it was sent")
+        return "send_unconfirmed:could not confirm that it was sent"
+    }
+
+    private suspend fun pollMessageSent(expectedMessage: String): Boolean {
+        var elapsed = 0L
+        while (elapsed <= AgentConstants.SEND_POLL_MAX_MS) {
+            if (verifyMessageSent(expectedMessage)) return true
+            delay(AgentConstants.SEND_POLL_INTERVAL_MS)
+            elapsed += AgentConstants.SEND_POLL_INTERVAL_MS
+        }
+        return false
+    }
+
+    private fun verifyMessageSent(expectedMessage: String): Boolean {
+        val inputNow = ax.readFocusedInputText()
+        if (inputNow != null && inputNow.isBlank()) return true
+        if (expectedMessage.isBlank()) return inputNow == null
+        if (inputNow != null && !inputNow.contains(expectedMessage, ignoreCase = true)) return true
+        val postTree = ax.dumpTreeSummary()
+        return postTree.nodes.any { !it.editable && it.text.contains(expectedMessage.take(30), ignoreCase = true) }
+    }
+
+    /**
+     * Opens an app like a human first (one quick check on current/home window for its icon/label),
+     * then falls back immediately to the cached direct launch intent. Polls every 200 ms up to 3 s.
+     */
+    private suspend fun openApp(pkgOrName: String, g: PrnvGesture): String {
         if (pkgOrName.isBlank()) return "open_app_failed:empty"
-        val pm = packageManager
-        val direct = pm.getLaunchIntentForPackage(pkgOrName)
-        val intent = direct ?: findLaunchIntentByLabel(pkgOrName)
-        if (intent == null) return "open_app_failed:not_found:$pkgOrName"
+        val entry = appCache.resolve(pkgOrName)
+        val targetPkg = entry?.packageName ?: pkgOrName.trim()
+        val label = entry?.label ?: pkgOrName.trim()
+        updateStatus("Opening $label")
+
+        // Step 1: One fast check on current/home screen for the icon/label (never opens app drawer).
+        val iconNode = ax.findAppIconNode(label, targetPkg)
+        if (iconNode != null) {
+            val tapped = if (ax.clickNode(iconNode)) true
+            else withOverlaysHidden { g.tapPixels(iconNode.centerX, iconNode.centerY) }
+            if (tapped && waitForAppWindow(targetPkg)) {
+                Log.i(AgentConstants.LOG_TAG, "open_app mode=icon_tap")
+                return "ok:icon_tap"
+            }
+        }
+
+        // Step 2: Immediate fallback to cached direct launch intent.
+        val intent = appCache.launchIntentFor(targetPkg)
+            ?: return "open_app_failed:not_found:$pkgOrName"
         return try {
             intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             ax.startActivity(intent)
-            "ok"
+            waitForAppWindow(targetPkg)
+            Log.i(AgentConstants.LOG_TAG, "open_app mode=intent")
+            "ok:intent"
         } catch (e: RuntimeException) {
             "open_app_failed:${e.javaClass.simpleName}"
         }
     }
 
-    private fun findLaunchIntentByLabel(label: String): Intent? {
-        val query = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
-        val matches = packageManager.queryIntentActivities(query, 0)
-        val match = matches.firstOrNull {
-            it.loadLabel(packageManager).toString().equals(label, ignoreCase = true)
-        } ?: matches.firstOrNull {
-            it.loadLabel(packageManager).toString().contains(label, ignoreCase = true)
-        } ?: return null
-        return packageManager.getLaunchIntentForPackage(match.activityInfo.packageName)
+    private suspend fun waitForAppWindow(targetPkg: String): Boolean {
+        var elapsed = 0L
+        while (elapsed <= AgentConstants.APP_OPEN_POLL_MAX_MS) {
+            val fg = ax.currentForegroundPackage()
+            if (fg.isNotBlank() && fg.equals(targetPkg, ignoreCase = true)) return true
+            delay(AgentConstants.APP_OPEN_POLL_INTERVAL_MS)
+            elapsed += AgentConstants.APP_OPEN_POLL_INTERVAL_MS
+        }
+        return false
     }
 
-    fun end(reason: String? = null, showToast: Boolean = false, bringAppForward: Boolean = false) {
-        if (ending && active !== this) return
+    private suspend fun waitForPackageLeave(pkgToLeave: String, maxMs: Long) {
+        var elapsed = 0L
+        while (elapsed < maxMs) {
+            val fg = ax.currentForegroundPackage()
+            if (fg.isNotBlank() && fg != pkgToLeave) return
+            delay(AgentConstants.TAP_TREE_POLL_INTERVAL_MS)
+            elapsed += AgentConstants.TAP_TREE_POLL_INTERVAL_MS
+        }
+    }
+
+    private suspend fun waitForTreeChange(previousHash: Int) {
+        var elapsed = 0L
+        while (elapsed < AgentConstants.TAP_TREE_POLL_MAX_MS) {
+            delay(AgentConstants.TAP_TREE_POLL_INTERVAL_MS)
+            elapsed += AgentConstants.TAP_TREE_POLL_INTERVAL_MS
+            val nowHash = ax.dumpTreeSummary().treeHash
+            if (nowHash != previousHash) return
+        }
+    }
+
+    private fun describeAction(action: GeminiClient.Action, targetNode: PrnvWindows.NodeSnapshot?): String {
+        val reason = action.reason.trim()
+        return when (action.type) {
+            "open_app" -> {
+                val label = appCache.resolve(action.pkg)?.label ?: action.pkg
+                "Opening $label"
+            }
+            "tap" -> {
+                val target = targetNode?.label()?.take(40).orEmpty()
+                    .ifBlank { reason.take(40) }
+                if (target.isNotBlank()) "Tapping $target" else "Tapping button"
+            }
+            "swipe" -> when {
+                action.y > action.y2 -> "Swiping up"
+                action.y < action.y2 -> "Swiping down"
+                action.x > action.x2 -> "Swiping left"
+                action.x < action.x2 -> "Swiping right"
+                else -> "Swiping screen"
+            }
+            "type" -> "Typing message"
+            "send" -> "Sending message"
+            "back" -> "Going back"
+            "home" -> "Going Home"
+            "wait" -> "Waiting ${action.waitSeconds.coerceIn(AgentConstants.WAIT_MIN_SECONDS, AgentConstants.WAIT_MAX_SECONDS)}s"
+            else -> reason.ifBlank { action.type }
+        }
+    }
+
+    private fun addPlainStep(plainSteps: MutableList<String>, label: String) {
+        val clean = label.trim().take(80)
+        if (clean.isEmpty()) return
+        if (plainSteps.lastOrNull()?.equals(clean, ignoreCase = true) == true) return
+        plainSteps.add(clean)
+    }
+
+    private fun normalizeFindingKey(text: String): String =
+        text.trim()
+            .removePrefix("-")
+            .removePrefix("•")
+            .trim()
+            .lowercase()
+            .replace(Regex("""[^\p{L}\p{N}\s]"""), "")
+            .replace(Regex("""\s+"""), " ")
+
+    private fun deduplicateFindings(items: List<String>): List<String> {
+        val seen = LinkedHashSet<String>()
+        val result = mutableListOf<String>()
+        for (raw in items) {
+            val clean = raw.trim().removePrefix("-").removePrefix("•").trim()
+            if (clean.isEmpty()) continue
+            val key = normalizeFindingKey(clean)
+            if (key.isEmpty() || !seen.add(key)) continue
+            result.add(clean)
+        }
+        return result
+    }
+
+    private fun addFinding(findings: MutableList<String>, raw: String) {
+        val clean = raw.trim().removePrefix("-").removePrefix("•").trim().take(AgentConstants.MAX_FINDING_CHARS)
+        val key = normalizeFindingKey(clean)
+        if (key.isEmpty()) return
+        if (findings.any { normalizeFindingKey(it) == key }) return
+        if (findings.size >= AgentConstants.MAX_FINDINGS) findings.removeAt(0)
+        findings.add(clean)
+        while (findings.sumOf { it.length } > AgentConstants.MAX_FINDINGS_TOTAL_CHARS && findings.size > 1) {
+            findings.removeAt(0)
+        }
+    }
+
+    private fun addProblem(problems: MutableList<String>, raw: String) {
+        val clean = raw.trim()
+        if (clean.isEmpty() || problems.any { it.equals(clean, ignoreCase = true) }) return
+        problems.add(clean)
+    }
+
+    private fun isReportTooShort(draft: String, command: String): Boolean {
+        val cleaned = draft.trim()
+        if (cleaned.isEmpty()) return true
+        val generic = cleaned.equals("done", true) ||
+            cleaned.contains("screen visible", true) ||
+            cleaned.contains("task completed", true) && cleaned.length < AgentConstants.SHORT_REPORT_MIN_CHARS
+        val isReadTask = readTaskRegex.containsMatchIn(command)
+        return generic || (isReadTask && cleaned.length < AgentConstants.SHORT_REPORT_MIN_CHARS)
+    }
+
+    private suspend fun maybeEnhanceReport(
+        apiKey: String,
+        model: String,
+        command: String,
+        draft: String,
+        findings: List<String>,
+        plainSteps: List<String>,
+        lastTree: PrnvWindows.TreeSnapshot,
+        lastScreenshot: String?
+    ): String {
+        val uniqueFindings = deduplicateFindings(findings)
+        if (!isReportTooShort(draft, command)) return draft
+        updateStatus("Writing detailed report…")
+        val rewritten = gate.rewriteReport(
+            apiKey = apiKey,
+            model = model,
+            command = command,
+            draftReport = draft,
+            findings = uniqueFindings,
+            previousActions = plainSteps.takeLast(AgentConstants.MAX_HISTORY_ITEMS),
+            treeSummary = lastTree.summaryJson,
+            screenshotBase64 = lastScreenshot
+        ) { waitStatus ->
+            updateStatus(waitStatus, dotColor = 0xffffb74d.toInt())
+        }
+        return if (rewritten is GeminiClient.Outcome.ReportOk && rewritten.report.isNotBlank()) {
+            rewritten.report
+        } else draft
+    }
+
+    private fun buildLocalReport(
+        result: String,
+        findings: List<String>,
+        plainSteps: List<String>,
+        problems: List<String>
+    ): String = buildString {
+        val uniqueFindings = deduplicateFindings(findings)
+        appendLine("RESULT: $result")
+        appendLine("DETAILS SEEN:")
+        if (uniqueFindings.isEmpty()) appendLine("- None captured")
+        else uniqueFindings.forEach { appendLine("- $it") }
+        appendLine("STEPS DONE:")
+        if (plainSteps.isEmpty()) appendLine("- None")
+        else plainSteps.takeLast(12).forEach { appendLine("- $it") }
+        append("PROBLEMS: ")
+        append(if (problems.isEmpty()) "None" else problems.joinToString("; "))
+    }
+
+    private fun finishWithReport(fullReport: String, shortPill: String) {
+        MainActivity.showFinalReport(fullReport, shortPill)
+        end(shortPill, showToast = false, bringAppForward = true, keepReport = true)
+    }
+
+    fun end(
+        reason: String? = null,
+        showToast: Boolean = false,
+        bringAppForward: Boolean = false,
+        keepReport: Boolean = false
+    ) {
         if (active !== this) return
         ending = true
         current.value = null
@@ -381,6 +967,8 @@ class PrnvForeground : Service() {
             receiverRegistered = false
             runCatching { unregisterReceiver(locked) }
         }
+        edgeControls?.close()
+        edgeControls = null
         val pillShown = runCatching {
             reason != null && controls?.showEndPill(reason) == true
         }.getOrDefault(false)
@@ -389,7 +977,7 @@ class PrnvForeground : Service() {
         gesture = null
         StartWidget.refresh(this)
         if (reason == null) StartWidget.sessionCompleted(this)
-        MainActivity.update(reason.orEmpty())
+        if (!keepReport) MainActivity.update(reason.orEmpty())
         if (showToast && !reason.isNullOrBlank()) {
             main.post { Toast.makeText(this, reason, Toast.LENGTH_LONG).show() }
         }
@@ -398,7 +986,7 @@ class PrnvForeground : Service() {
                 ax.startActivity(Intent(ax, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
             }
         }
-        Log.i(TAG, reason ?: "Session stopped")
+        Log.i(AgentConstants.LOG_TAG, "session_end")
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
     }

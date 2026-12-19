@@ -135,9 +135,9 @@ internal object PrnvEditor {
     fun typeText(ax: PrnvWindows, text: String): TypeResult {
         if (text.isEmpty() || text.length > 8192) return TypeResult.Failed("Text length invalid.")
         val node = ax.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
-            ?: return TypeResult.Failed("No text field is focused.")
+            ?: return TypeResult.Failed("type refused: no text field focused, tap the buttons instead")
         if (!node.refresh() || !node.isEnabled || !node.isEditable) {
-            return TypeResult.Failed("Focused field is not editable.")
+            return TypeResult.Failed("type refused: no text field focused, tap the buttons instead")
         }
         if (AgentSafety.isSensitiveNode(node)) {
             return TypeResult.SensitiveField
@@ -156,6 +156,6 @@ internal object PrnvEditor {
             putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
         }
         val ok = node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
-        return if (ok) TypeResult.Ok else TypeResult.Failed("Field rejected ACTION_SET_TEXT.")
+        return if (ok) TypeResult.Ok else TypeResult.Failed("Field rejected text input.")
     }
 }

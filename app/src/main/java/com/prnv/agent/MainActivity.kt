@@ -248,6 +248,7 @@ class MainActivity : ComponentActivity() {
                     pending = pendingStart,
                     controlsEnabled = controlsEnabled,
                     message = status,
+                    finalReport = finalReport,
                     addWidget = if (offerWidget) ::addWidget else null
                 )
             }
@@ -286,6 +287,7 @@ class MainActivity : ComponentActivity() {
 
         offerWidget = false
         message = ""
+        finalReport = ""
         pendingCommand = command
         pendingStart = true
         controlsWait.begin(SystemClock.uptimeMillis())
@@ -502,6 +504,7 @@ class MainActivity : ComponentActivity() {
         private const val NOTIFICATIONS = 1
         private val visible = MutableStateFlow<MainActivity?>(null)
         private var message = ""
+        private var finalReport = ""
 
         internal fun isServiceEnabled(resolver: ContentResolver, service: ComponentName): Boolean {
             val enabled = Settings.Secure.getString(resolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES)
@@ -510,6 +513,12 @@ class MainActivity : ComponentActivity() {
 
         fun update(text: String? = null) {
             if (text != null) message = text
+            visible.value?.runOnUiThread { visible.value?.refresh() }
+        }
+
+        fun showFinalReport(report: String, shortStatus: String) {
+            finalReport = report
+            message = shortStatus
             visible.value?.runOnUiThread { visible.value?.refresh() }
         }
     }

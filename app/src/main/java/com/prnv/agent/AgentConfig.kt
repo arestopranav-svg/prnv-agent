@@ -25,15 +25,29 @@ class AgentConfig(context: Context) {
             prefs.edit().putString(KEY_LAST_COMMAND, value).apply()
         }
 
+    var overlayEdgeSide: Int
+        get() = if (prefs.getInt(KEY_OVERLAY_EDGE_SIDE, 1) < 0) -1 else 1
+        set(value) {
+            prefs.edit().putInt(KEY_OVERLAY_EDGE_SIDE, if (value < 0) -1 else 1).apply()
+        }
+
+    var overlayYFraction: Float
+        get() = prefs.getFloat(KEY_OVERLAY_Y_FRACTION, 0.45f).coerceIn(0.12f, 0.85f)
+        set(value) {
+            prefs.edit().putFloat(KEY_OVERLAY_Y_FRACTION, value.coerceIn(0.12f, 0.85f)).apply()
+        }
+
     fun clearApiKey() {
         prefs.edit().remove(KEY_API_KEY).apply()
     }
 
     companion object {
-        const val DEFAULT_MODEL = "gemini-2.5-flash"
+        const val DEFAULT_MODEL = "gemini-3.5-flash-lite"
         private const val PREFS_NAME = "agent_config"
         private const val KEY_API_KEY = "gemini_api_key"
         private const val KEY_MODEL = "gemini_model"
         private const val KEY_LAST_COMMAND = "last_command"
+        private const val KEY_OVERLAY_EDGE_SIDE = "overlay_edge_side"
+        private const val KEY_OVERLAY_Y_FRACTION = "overlay_y_fraction"
     }
 }

@@ -5,6 +5,7 @@ import android.accessibilityservice.InputMethod
 import android.app.KeyguardManager
 import android.content.Intent
 import android.graphics.Bitmap
+import android.graphics.Color
 import android.graphics.Rect
 import android.os.PowerManager
 import android.text.InputType
@@ -18,22 +19,36 @@ import android.view.accessibility.AccessibilityWindowInfo
 import android.view.inputmethod.EditorInfo
 import com.prnv.agent.MainActivity
 import com.prnv.agent.StartWidget
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import kotlin.coroutines.resume
+import kotlin.math.max
 import kotlin.math.roundToInt
 
 class PrnvWindows : AccessibilityService() {
     companion object {
         var instance: PrnvWindows? = null
             private set
+
+        private val sendLabelRegex = Regex(
+            pattern = """^(send|send\s+message|send\s+sms|send\s+chat|reply|bhej|bhejo|bhejein|bhej\s+do|भेज|भेजो|भेजें)$""",
+            option = RegexOption.IGNORE_CASE
+        )
+        private val sendContainsRegex = Regex(
+            pattern = """\b(send\s+message|send\s+sms|bhej\s*do|bhejo)\b""",
+            option = RegexOption.IGNORE_CASE
+        )
+        private val sendIdRegex = Regex(
+            pattern = """(^|[:_/\-.])(send|send_btn|btn_send|send_button|send_message|action_send|msg_send|fab_send)($|[:_/\-.])""",
+            option = RegexOption.IGNORE_CASE
+        )
     }
 
     override fun onServiceConnected() {
         instance = this
-        // Restore widget state if Android killed the previous process before a session ended.
         StartWidget.refresh(this)
         MainActivity.update()
     }
@@ -56,7 +71,6 @@ class PrnvWindows : AccessibilityService() {
         if (event.eventType == AccessibilityEvent.TYPE_TOUCH_INTERACTION_START) active.onUserTouch()
     }
 
-    // The non-interactive pill outlives the foreground session.
     private var endAlert: View? = null
 
     internal fun dismissEndAlert() {
@@ -71,7 +85,6 @@ class PrnvWindows : AccessibilityService() {
         pill.postDelayed({ if (endAlert === pill) dismissEndAlert() }, durationMs)
     }
 
-    // Some editors offer an Android input connection without exposing a view tree.
     class Binding(val window: Int, val app: String) {
         fun matches(id: Int, pkg: String?, type: Int) =
             window == id && app.isNotBlank() && app == pkg &&
@@ -144,91 +157,149 @@ class PrnvWindows : AccessibilityService() {
     }
 
     sealed class ScreenshotOutcome {
-        data class Ok(val base64Jpeg: String, val width: Int, val height: Int) : ScreenshotOutcome()
+        data class Ok(
+            val base64Jpeg: String,
+            val width: Int,
+            val height: Int,
+            val isMostlyBlack: Boolean
+        ) : ScreenshotOutcome()
         data class Error(val message: String) : ScreenshotOutcome()
     }
 
-    /** Captures the current screen via AccessibilityService.takeScreenshot, max 720px wide, JPEG quality 70. */
-    suspend fun captureScreenshotBase64(maxWidth: Int = 720, quality: Int = 70): ScreenshotOutcome =
-        suspendCancellableCoroutine { cont ->
-            if (!isScreenUnlocked()) {
-                cont.resume(ScreenshotOutcome.Error("Screen is locked. Unlock your phone and try again."))
-                return@suspendCancellableCoroutine
+    /**
+     * Captures the screen via AccessibilityService.takeScreenshot, scaled so the longest side
+     * is <= maxDim (1024px), JPEG quality 70. Retries locally on INTERVAL_TIME_SHORT throttling.
+     */
+    suspend fun captureScreenshotBase64(
+        maxDim: Int = AgentConstants.SCREENSHOT_MAX_DIM,
+        quality: Int = AgentConstants.SCREENSHOT_QUALITY
+    ): ScreenshotOutcome {
+        var throttleRetries = 0
+        while (true) {
+            val (outcome, throttled) = takeSingleScreenshot(maxDim, quality)
+            if (throttled && throttleRetries < AgentConstants.SCREENSHOT_MAX_LOCAL_RETRIES) {
+                throttleRetries++
+                delay(AgentConstants.SCREENSHOT_THROTTLE_RETRY_MS)
+                continue
             }
-            try {
-                takeScreenshot(
-                    Display.DEFAULT_DISPLAY,
-                    mainExecutor,
-                    object : TakeScreenshotCallback {
-                        override fun onSuccess(screenshot: ScreenshotResult) {
-                            if (!cont.isActive) {
-                                screenshot.hardwareBuffer.close()
-                                return
-                            }
-                            val outcome = try {
-                                screenshot.hardwareBuffer.use { buffer ->
-                                    val hw = Bitmap.wrapHardwareBuffer(buffer, screenshot.colorSpace)
-                                        ?: return@use ScreenshotOutcome.Error("Could not decode screenshot buffer.")
+            return outcome
+        }
+    }
+
+    private suspend fun takeSingleScreenshot(
+        maxDim: Int,
+        quality: Int
+    ): Pair<ScreenshotOutcome, Boolean> = suspendCancellableCoroutine { cont ->
+        if (!isScreenUnlocked()) {
+            cont.resume(ScreenshotOutcome.Error("Screen is locked. Unlock your phone and try again.") to false)
+            return@suspendCancellableCoroutine
+        }
+        try {
+            takeScreenshot(
+                Display.DEFAULT_DISPLAY,
+                mainExecutor,
+                object : TakeScreenshotCallback {
+                    override fun onSuccess(screenshot: ScreenshotResult) {
+                        if (!cont.isActive) {
+                            screenshot.hardwareBuffer.close()
+                            return
+                        }
+                        val outcome = try {
+                            screenshot.hardwareBuffer.use { buffer ->
+                                val hw = Bitmap.wrapHardwareBuffer(buffer, screenshot.colorSpace)
+                                    ?: return@use ScreenshotOutcome.Error("Could not decode screenshot buffer.")
+                                try {
+                                    val sw = hw.copy(Bitmap.Config.ARGB_8888, false)
+                                        ?: return@use ScreenshotOutcome.Error("Could not copy screenshot bitmap.")
                                     try {
-                                        val sw = hw.copy(Bitmap.Config.ARGB_8888, false)
-                                            ?: return@use ScreenshotOutcome.Error("Could not copy screenshot bitmap.")
+                                        val longest = max(sw.width, sw.height)
+                                        val scaled = if (longest > maxDim) {
+                                            val scale = maxDim.toFloat() / longest
+                                            val newW = (sw.width * scale).roundToInt().coerceAtLeast(1)
+                                            val newH = (sw.height * scale).roundToInt().coerceAtLeast(1)
+                                            Bitmap.createScaledBitmap(sw, newW, newH, true)
+                                        } else sw
                                         try {
-                                            val scaled = if (sw.width > maxWidth) {
-                                                val scale = maxWidth.toFloat() / sw.width
-                                                val newH = (sw.height * scale).roundToInt().coerceAtLeast(1)
-                                                Bitmap.createScaledBitmap(sw, maxWidth, newH, true)
-                                            } else sw
-                                            try {
-                                                val out = ByteArrayOutputStream()
-                                                if (!scaled.compress(Bitmap.CompressFormat.JPEG, quality, out)) {
-                                                    ScreenshotOutcome.Error("Could not JPEG-encode screenshot.")
-                                                } else {
-                                                    val encoded = Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
-                                                    ScreenshotOutcome.Ok(encoded, scaled.width, scaled.height)
-                                                }
-                                            } finally {
-                                                if (scaled !== sw) scaled.recycle()
+                                            val mostlyBlack = isBitmapMostlyBlack(scaled)
+                                            val out = ByteArrayOutputStream()
+                                            if (!scaled.compress(Bitmap.CompressFormat.JPEG, quality, out)) {
+                                                ScreenshotOutcome.Error("Could not JPEG-encode screenshot.")
+                                            } else {
+                                                val encoded = Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
+                                                ScreenshotOutcome.Ok(encoded, scaled.width, scaled.height, mostlyBlack)
                                             }
                                         } finally {
-                                            sw.recycle()
+                                            if (scaled !== sw) scaled.recycle()
                                         }
                                     } finally {
-                                        hw.recycle()
+                                        sw.recycle()
                                     }
+                                } finally {
+                                    hw.recycle()
                                 }
-                            } catch (e: RuntimeException) {
-                                ScreenshotOutcome.Error("Screenshot processing failed: ${e.javaClass.simpleName}")
                             }
-                            if (cont.isActive) cont.resume(outcome)
+                        } catch (e: RuntimeException) {
+                            ScreenshotOutcome.Error("Screenshot processing failed: ${e.javaClass.simpleName}")
                         }
+                        if (cont.isActive) cont.resume(outcome to false)
+                    }
 
-                        override fun onFailure(errorCode: Int) {
-                            val reason = when (errorCode) {
-                                ERROR_TAKE_SCREENSHOT_INTERNAL_ERROR -> "internal screenshot error"
-                                ERROR_TAKE_SCREENSHOT_NO_ACCESSIBILITY_ACCESS -> "missing screenshot permission in Accessibility"
-                                ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT -> "screenshot rate limited"
-                                ERROR_TAKE_SCREENSHOT_INVALID_DISPLAY -> "invalid display"
-                                ERROR_TAKE_SCREENSHOT_INVALID_WINDOW -> "invalid window"
-                                else -> "error code $errorCode"
-                            }
-                            if (cont.isActive) cont.resume(ScreenshotOutcome.Error("Screenshot failed ($reason)."))
+                    override fun onFailure(errorCode: Int) {
+                        val throttled = errorCode == ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT
+                        val reason = when (errorCode) {
+                            ERROR_TAKE_SCREENSHOT_INTERNAL_ERROR -> "internal screenshot error"
+                            ERROR_TAKE_SCREENSHOT_NO_ACCESSIBILITY_ACCESS -> "missing screenshot permission in Accessibility"
+                            ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT -> "screenshot rate limited"
+                            ERROR_TAKE_SCREENSHOT_INVALID_DISPLAY -> "invalid display"
+                            ERROR_TAKE_SCREENSHOT_INVALID_WINDOW -> "invalid window"
+                            else -> "error code $errorCode"
+                        }
+                        if (cont.isActive) {
+                            cont.resume(ScreenshotOutcome.Error("Screenshot failed ($reason).") to throttled)
                         }
                     }
-                )
-            } catch (e: RuntimeException) {
-                if (cont.isActive) cont.resume(ScreenshotOutcome.Error("Screenshot failed: ${e.javaClass.simpleName}"))
+                }
+            )
+        } catch (e: RuntimeException) {
+            if (cont.isActive) {
+                cont.resume(ScreenshotOutcome.Error("Screenshot failed: ${e.javaClass.simpleName}") to false)
             }
         }
+    }
+
+    private fun isBitmapMostlyBlack(bitmap: Bitmap): Boolean {
+        val w = bitmap.width
+        val h = bitmap.height
+        if (w <= 0 || h <= 0) return true
+        val samples = 10
+        var total = 0
+        var dark = 0
+        for (ix in 1 until samples) {
+            for (iy in 1 until samples) {
+                val px = bitmap.getPixel((w * ix) / samples, (h * iy) / samples)
+                val lum = Color.red(px) + Color.green(px) + Color.blue(px)
+                total++
+                if (lum <= 12) dark++
+            }
+        }
+        return total > 0 && dark >= (total * 98) / 100
+    }
 
     data class NodeSnapshot(
+        val index: Int,
         val text: String,
         val desc: String,
+        val viewId: String,
         val className: String,
         val bounds: Rect,
         val clickable: Boolean,
         val editable: Boolean,
-        val sensitive: Boolean
+        val checked: Boolean,
+        val sensitive: Boolean,
+        val node: AccessibilityNodeInfo?
     ) {
+        val centerX: Int get() = bounds.centerX()
+        val centerY: Int get() = bounds.centerY()
         fun label(): String = text.ifBlank { desc }
     }
 
@@ -236,8 +307,12 @@ class PrnvWindows : AccessibilityService() {
         val currentPackage: String,
         val summaryJson: String,
         val screenTextHint: String,
-        val nodes: List<NodeSnapshot>
+        val nodes: List<NodeSnapshot>,
+        val treeHash: Int,
+        val isSparse: Boolean
     ) {
+        fun findNodeByIndex(index: Int): NodeSnapshot? = nodes.firstOrNull { it.index == index }
+
         fun findNodeAt(xPx: Int, yPx: Int): NodeSnapshot? {
             return nodes
                 .filter { it.bounds.contains(xPx, yPx) && (it.clickable || it.label().isNotBlank() || it.editable) }
@@ -245,19 +320,48 @@ class PrnvWindows : AccessibilityService() {
         }
     }
 
-    /** Collects up to [maxNodes] visible nodes for Gemini context, redacting sensitive/password values. */
-    fun dumpTreeSummary(maxNodes: Int = 120): TreeSnapshot {
-        val root = rootInActiveWindow ?: return TreeSnapshot("", "[]", "", emptyList())
+    private fun activeAppRoot(): AccessibilityNodeInfo? {
+        val activeRoot = rootInActiveWindow
+        if (activeRoot != null && activeRoot.packageName?.toString() != AgentConstants.OWN_PACKAGE) {
+            return activeRoot
+        }
+        // Fallback: inspect interactive windows excluding our own package/overlay.
+        val candidates = windows.filter {
+            it.type == AccessibilityWindowInfo.TYPE_APPLICATION &&
+                it.root?.packageName?.toString() != AgentConstants.OWN_PACKAGE
+        }
+        return candidates.firstOrNull { it.isActive }?.root
+            ?: candidates.firstOrNull { it.isFocused }?.root
+            ?: candidates.firstOrNull()?.root
+    }
+
+    fun currentForegroundPackage(): String = activeAppRoot()?.packageName?.toString().orEmpty()
+
+    /**
+     * Collects a compact text accessibility tree (max 150 nodes, 80 chars/text), skipping com.prnv.agent.
+     * Password fields emit "[password field]" instead of content.
+     */
+    fun dumpTreeSummary(
+        maxNodes: Int = AgentConstants.MAX_TREE_NODES,
+        maxChars: Int = AgentConstants.MAX_NODE_TEXT_CHARS
+    ): TreeSnapshot {
+        val root = activeAppRoot()
+            ?: return TreeSnapshot("", "{\"pkg\":\"\",\"nodes\":[]}", "", emptyList(), 0, isSparse = true)
         val currentPkg = root.packageName?.toString().orEmpty()
         val array = JSONArray()
         val snapshots = mutableListOf<NodeSnapshot>()
         val textHintBuilder = StringBuilder()
+        val hashBuilder = StringBuilder(currentPkg).append('|')
         val queue = ArrayDeque<AccessibilityNodeInfo>()
         queue.add(root)
         val rect = Rect()
+        var nextIndex = 0
+        var meaningfulCount = 0
+        var hasWebView = false
 
         while (queue.isNotEmpty() && snapshots.size < maxNodes) {
             val node = queue.removeFirst()
+            if (node.packageName?.toString() == AgentConstants.OWN_PACKAGE) continue
             val childCount = node.childCount
             for (i in 0 until childCount) {
                 node.getChild(i)?.let(queue::addLast)
@@ -266,61 +370,254 @@ class PrnvWindows : AccessibilityService() {
             node.getBoundsInScreen(rect)
             if (rect.width() <= 0 || rect.height() <= 0) continue
 
-            val sensitive = AgentSafety.isSensitiveNode(node)
-            val rawText = if (sensitive) "" else node.text?.toString().orEmpty().trim().take(120)
-            val rawDesc = node.contentDescription?.toString().orEmpty().trim().take(120)
+            val cls = node.className?.toString().orEmpty().substringAfterLast('.')
+            if (cls.contains("WebView", ignoreCase = true)) hasWebView = true
+
+            val isPassword = node.isPassword || PrnvEditor.sensitive(node.inputType)
+            val sensitive = isPassword || AgentSafety.isSensitiveNode(node)
+            val rawText = if (isPassword) "[password field]"
+            else if (sensitive) "[sensitive field]"
+            else node.text?.toString().orEmpty().trim().take(maxChars)
+            val rawDesc = node.contentDescription?.toString().orEmpty().trim().take(maxChars)
+            val viewId = node.viewIdResourceName?.substringAfterLast('/').orEmpty().take(50)
             val clickable = node.isClickable
             val editable = node.isEditable
-            val cls = node.className?.toString().orEmpty().substringAfterLast('.')
+            val checked = node.isCheckable && node.isChecked
 
-            if (rawText.isEmpty() && rawDesc.isEmpty() && !clickable && !editable && !sensitive) continue
+            if (rawText.isEmpty() && rawDesc.isEmpty() && !clickable && !editable && !checked && !sensitive) {
+                continue
+            }
 
+            if (rawText.isNotEmpty() || rawDesc.isNotEmpty() || editable || checked) meaningfulCount++
+
+            val idx = nextIndex++
             val copyBounds = Rect(rect)
             snapshots.add(
                 NodeSnapshot(
+                    index = idx,
                     text = rawText,
                     desc = rawDesc,
+                    viewId = viewId,
                     className = cls,
                     bounds = copyBounds,
                     clickable = clickable,
                     editable = editable,
-                    sensitive = sensitive
+                    checked = checked,
+                    sensitive = sensitive,
+                    node = node
                 )
             )
-            if (textHintBuilder.length < 1500) {
+            if (textHintBuilder.length < 1500 && !sensitive) {
                 if (rawText.isNotEmpty()) textHintBuilder.append(rawText).append(' ')
                 if (rawDesc.isNotEmpty()) textHintBuilder.append(rawDesc).append(' ')
             }
+            hashBuilder
+                .append(cls).append(':')
+                .append(rawText).append(':')
+                .append(rawDesc).append(':')
+                .append(viewId).append(':')
+                .append(if (clickable) 1 else 0)
+                .append(if (editable) 1 else 0)
+                .append(if (checked) 1 else 0)
+                .append(copyBounds.centerX()).append(',').append(copyBounds.centerY())
+                .append(';')
 
             val obj = JSONObject()
+                .put("i", idx)
                 .put("c", cls)
-                .put("b", JSONArray().put(rect.left).put(rect.top).put(rect.right).put(rect.bottom))
-            if (sensitive) {
-                obj.put("sensitive", true)
-            } else if (rawText.isNotEmpty()) {
-                obj.put("t", rawText)
-            }
+                .put("cx", copyBounds.centerX())
+                .put("cy", copyBounds.centerY())
+            if (rawText.isNotEmpty()) obj.put("t", rawText)
             if (rawDesc.isNotEmpty()) obj.put("d", rawDesc)
+            if (viewId.isNotEmpty()) obj.put("id", viewId)
             if (clickable) obj.put("click", true)
             if (editable) obj.put("edit", true)
+            if (checked) obj.put("chk", true)
             array.put(obj)
         }
 
         val summary = JSONObject()
-            .put("package", currentPkg)
+            .put("pkg", currentPkg)
             .put("nodes", array)
             .toString()
+
+        val isSparse = snapshots.size < AgentConstants.SPARSE_TREE_NODE_THRESHOLD ||
+            meaningfulCount < 2 ||
+            (hasWebView && meaningfulCount < 6)
 
         return TreeSnapshot(
             currentPackage = currentPkg,
             summaryJson = summary,
             screenTextHint = textHintBuilder.toString(),
-            nodes = snapshots
+            nodes = snapshots,
+            treeHash = hashBuilder.toString().hashCode(),
+            isSparse = isSparse
         )
+    }
+
+    /** Clicks the given node or walks up to a clickable parent using ACTION_CLICK. */
+    fun clickNode(snapshot: NodeSnapshot): Boolean {
+        val raw = snapshot.node ?: return false
+        if (!runCatching { raw.refresh() }.getOrDefault(false)) return false
+        var current: AccessibilityNodeInfo? = raw
+        var depth = 0
+        while (current != null && depth <= 4) {
+            if (current.isClickable && current.isEnabled) {
+                if (current.performAction(AccessibilityNodeInfo.ACTION_CLICK)) return true
+            }
+            current = current.parent
+            depth++
+        }
+        return raw.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+    }
+
+    /**
+     * One fast check for an app icon or label on the current/home window (never opens app drawer).
+     * Returns a clickable NodeSnapshot if found immediately, otherwise null.
+     */
+    fun findAppIconNode(label: String, targetPackage: String): NodeSnapshot? {
+        val normLabel = AppLauncherCache.normalize(label)
+        val normPkg = targetPackage.trim().lowercase()
+        if (normLabel.isEmpty() && normPkg.isEmpty()) return null
+
+        val candidateRoots = mutableListOf<AccessibilityNodeInfo>()
+        activeAppRoot()?.let { candidateRoots.add(it) }
+        for (win in windows) {
+            if (win.type != AccessibilityWindowInfo.TYPE_APPLICATION) continue
+            val root = win.root ?: continue
+            val pkg = root.packageName?.toString().orEmpty()
+            if (pkg == AgentConstants.OWN_PACKAGE) continue
+            if (candidateRoots.none { it === root }) {
+                candidateRoots.add(root)
+            }
+        }
+
+        val rect = Rect()
+        var best: NodeSnapshot? = null
+        var bestScore = 0
+        for (root in candidateRoots) {
+            val queue = ArrayDeque<AccessibilityNodeInfo>()
+            queue.add(root)
+            var visited = 0
+            while (queue.isNotEmpty() && visited < 160) {
+                val node = queue.removeFirst()
+                visited++
+                if (node.packageName?.toString() == AgentConstants.OWN_PACKAGE) continue
+                for (i in 0 until node.childCount) {
+                    node.getChild(i)?.let(queue::addLast)
+                }
+                if (!node.isVisibleToUser || !node.isEnabled || node.isEditable) continue
+                val text = node.text?.toString().orEmpty().trim()
+                val desc = node.contentDescription?.toString().orEmpty().trim()
+                if (text.isEmpty() && desc.isEmpty()) continue
+
+                val nText = AppLauncherCache.normalize(text)
+                val nDesc = AppLauncherCache.normalize(desc)
+                val score = when {
+                    normLabel.isNotEmpty() && (nText == normLabel || nDesc == normLabel) -> 100
+                    normLabel.isNotEmpty() && (nDesc.startsWith("$normLabel ") || nText.startsWith("$normLabel ")) -> 85
+                    normLabel.length >= 3 && (nDesc.contains(normLabel) || nText.contains(normLabel)) -> 70
+                    else -> 0
+                }
+                if (score <= bestScore) continue
+                // Ensure the node or an immediate parent is clickable like a launcher icon.
+                val hasClickableTarget = node.isClickable ||
+                    node.parent?.isClickable == true ||
+                    node.parent?.parent?.isClickable == true
+                if (!hasClickableTarget) continue
+
+                node.getBoundsInScreen(rect)
+                if (rect.width() <= 0 || rect.height() <= 0) continue
+
+                bestScore = score
+                best = NodeSnapshot(
+                    index = -1,
+                    text = text,
+                    desc = desc,
+                    viewId = node.viewIdResourceName.orEmpty(),
+                    className = node.className?.toString().orEmpty().substringAfterLast('.'),
+                    bounds = Rect(rect),
+                    clickable = node.isClickable,
+                    editable = false,
+                    checked = node.isChecked,
+                    sensitive = false,
+                    node = node
+                )
+                if (bestScore >= 100) return best
+            }
+        }
+        return best
+    }
+
+    /** Finds and clicks the Send button in the current non-agent window via ACTION_CLICK. */
+    fun clickSendButton(): Boolean {
+        val root = activeAppRoot() ?: return false
+        val queue = ArrayDeque<AccessibilityNodeInfo>()
+        queue.add(root)
+        var best: AccessibilityNodeInfo? = null
+        var bestScore = 0
+        var visited = 0
+
+        while (queue.isNotEmpty() && visited < 220) {
+            val node = queue.removeFirst()
+            visited++
+            if (node.packageName?.toString() == AgentConstants.OWN_PACKAGE) continue
+            for (i in 0 until node.childCount) {
+                node.getChild(i)?.let(queue::addLast)
+            }
+            if (!node.isVisibleToUser || !node.isEnabled) continue
+            val text = node.text?.toString().orEmpty().trim()
+            val desc = node.contentDescription?.toString().orEmpty().trim()
+            val viewId = node.viewIdResourceName.orEmpty()
+
+            val score = when {
+                sendLabelRegex.matches(text) || sendLabelRegex.matches(desc) -> 100
+                sendIdRegex.containsMatchIn(viewId) && (node.isClickable || node.parent?.isClickable == true) -> 90
+                sendContainsRegex.containsMatchIn(text) || sendContainsRegex.containsMatchIn(desc) -> 80
+                else -> 0
+            }
+            if (score > bestScore) {
+                bestScore = score
+                best = node
+            }
+        }
+
+        val target = best ?: return false
+        var current: AccessibilityNodeInfo? = target
+        var depth = 0
+        while (current != null && depth <= 4) {
+            if (current.isClickable && current.isEnabled) {
+                if (current.performAction(AccessibilityNodeInfo.ACTION_CLICK)) return true
+            }
+            current = current.parent
+            depth++
+        }
+        return target.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+    }
+
+    /** Returns the visible text inside the focused editable input field, or null if none / password. */
+    fun readFocusedInputText(): String? {
+        val node = findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: return null
+        if (!runCatching { node.refresh() }.getOrDefault(false)) return null
+        if (!node.isEditable || node.isPassword || PrnvEditor.sensitive(node.inputType)) return null
+        return if (node.isShowingHintText) "" else node.text?.toString().orEmpty()
+    }
+
+    /** Attempts to submit the focused input via IME enter / send action. */
+    fun triggerImeEnter(): Boolean {
+        val node = findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+        if (node != null && runCatching { node.refresh() }.getOrDefault(false) && node.isEditable) {
+            if (node.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)) {
+                return true
+            }
+        }
+        val ime = inputMethod ?: return false
+        val connection = (if (ime.currentInputStarted) ime.currentInputConnection else null) ?: return false
+        connection.performEditorAction(EditorInfo.IME_ACTION_SEND)
+        return true
     }
 }
 
-// Match specific panel contents because System UI also owns confirmation dialogs.
 private val systemPanelIds = listOf(
     "notification_stack_scroller", "qs_panel", "quick_settings_panel",
     "volume_panel_expand_view_contents"
