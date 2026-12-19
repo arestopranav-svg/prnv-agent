@@ -3,5 +3,5 @@ dependencyResolutionManagement {
     repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
     repositories { mavenCentral(); google() }
 }
-rootProject.name = "Joyride"
+rootProject.name = "PRNV Agent"
 include(":app")

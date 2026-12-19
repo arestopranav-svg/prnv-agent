@@ -12,7 +12,7 @@
     </style>
     <style name="App" parent="android:style/Theme.Material.NoActionBar">
         <item name="android:windowBackground">#000000</item>
-        <item name="android:colorAccent">@color/joyride_blue</item>
+        <item name="android:colorAccent">@color/prnv_blue</item>
         <item name="android:windowLightStatusBar">false</item>
         <item name="android:windowLightNavigationBar">false</item>
         <item name="android:alertDialogTheme">@style/OptionsDialog</item>

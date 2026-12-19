@@ -92,7 +92,7 @@ internal class PrnvOverlays(private val ax: PrnvWindows, announcementMs: Long) :
         wm.addView(notice, layout(WRAP_CONTENT, WRAP_CONTENT, FLAG_NOT_TOUCHABLE).apply {
             gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
             y = topInset + dp(6)
-            title = "Joyride session end"
+            title = "PRNV Agent session end"
         })
         ax.keepEndPill(notice, 5_000L)
         return true

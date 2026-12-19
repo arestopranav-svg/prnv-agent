@@ -8,118 +8,71 @@ import android.graphics.Rect
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
-import org.json.JSONObject
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlin.coroutines.resume
+import kotlin.math.roundToInt
 
-/** A continued stroke keeps one Android pointer down across separate commands. Main thread only. */
-internal class PrnvGesture(private val ax: PrnvWindows, private val screen: Rect,
-    private val overlay: PrnvOverlays, private val holdLimitMs: Long) {
+/** Converts 0-1000 screenshot-relative coordinates to real pixels and dispatches gestures. */
+internal class PrnvGesture(
+    private val ax: PrnvWindows,
+    private val screen: Rect,
+    private val overlay: PrnvOverlays
+) {
     private val main = Handler(Looper.getMainLooper())
-    private var held: Touch? = null
-    private var lastId = 0L
 
-    private inner class Touch(val id: Long, var x: Float, var y: Float) {
-        var stroke = StrokeDescription(at(x, y), 0, 16, true)
-        var pending = false
-        var cancelled = false
-        val expiry = Runnable { if (held === this) cancel() }
-
-        fun send(done: (Boolean) -> Unit) {
-            pending = true
-            dispatch(stroke) { ok ->
-                pending = false
-                if (!ok) clear()
-                if (cancelled && ok) release {}
-                done(ok && !cancelled)
-            }
-        }
-
-        fun clear() {
-            main.removeCallbacks(expiry)
-            if (held === this) held = null
-        }
-
-        fun release(done: (Boolean) -> Unit) {
-            clear()
-            // Only continue the original pointer. Never retry a failed release as a new tap.
-            dispatch(stroke.continueStroke(at(x, y), 0, 1, false), done)
-        }
+    fun toScreenPixels(normX: Int, normY: Int): Pair<Int, Int> {
+        val clampedX = normX.coerceIn(0, 1000)
+        val clampedY = normY.coerceIn(0, 1000)
+        val px = (screen.left + (clampedX / 1000f) * (screen.width() - 1).coerceAtLeast(1))
+            .roundToInt().coerceIn(screen.left, (screen.right - 1).coerceAtLeast(screen.left))
+        val py = (screen.top + (clampedY / 1000f) * (screen.height() - 1).coerceAtLeast(1))
+            .roundToInt().coerceIn(screen.top, (screen.bottom - 1).coerceAtLeast(screen.top))
+        return px to py
     }
 
-    fun cancel(id: Long? = null) {
-        // A cancel may arrive before its down, or after a later gesture has begun.
-        if (id != null) {
-            if (id < lastId) return
-            lastId = id
-        }
-        val touch = held ?: return
-        if (touch.cancelled) return
-        touch.cancelled = true
-        main.removeCallbacks(touch.expiry)
-        if (!touch.pending) touch.release {}
+    suspend fun tapNormalized(normX: Int, normY: Int): Boolean {
+        val (px, py) = toScreenPixels(normX, normY)
+        overlay.point(px.toFloat(), py.toFloat(), press = true)
+        val path = Path().apply { moveTo(px.toFloat(), py.toFloat()) }
+        return dispatch(StrokeDescription(path, 0, TAP_DURATION_MS))
     }
 
-    private fun at(x: Float, y: Float) = Path().apply { moveTo(x, y) }
-
-    fun apply(method: String, p: JSONObject, width: Int, height: Int, done: (Boolean) -> Unit) {
-        val sx = screen.width().toFloat() / width
-        val sy = screen.height().toFloat() / height
-        val x = p.optInt("x", p.optInt("from_x", -1)) * sx
-        val y = p.optInt("y", p.optInt("from_y", -1)) * sy
-        if (!screen.contains(x.toInt(), y.toInt())) return done(false)
-        val phase = p.optString("phase")
-        val id = p.optLong("gesture_id", -1)
-        val touch = held
-        if (touch != null && (touch.pending || touch.cancelled || method != "drag" ||
-                id != touch.id || id <= 0 || (phase != "move" && phase != "up"))) return done(false)
-        if (phase == "down" && id <= lastId) return done(false)
-        overlay.point(x, y, method == "click" || phase == "down" || (method == "drag" && phase.isEmpty()))
-        when (method) {
-            "skydive_cursor" -> done(true)
-            "click" -> dispatch(StrokeDescription(at(x, y), 0,
-                if (p.optString("mouse_button") == "right") 600 else 45), done)
-            "drag" -> when (phase) {
-                "down" -> {
-                    lastId = id
-                    val next = Touch(id, x, y)
-                    held = next
-                    main.postDelayed(next.expiry, holdLimitMs)
-                    next.send(done)
-                }
-                "move" -> {
-                    if (touch == null) return done(false)
-                    // Android rejects an empty continuation. Keep the existing pointer instead.
-                    if (x == touch.x && y == touch.y) return done(true)
-                    val path = at(touch.x, touch.y).apply { lineTo(x, y) }
-                    touch.stroke = touch.stroke.continueStroke(path, 0, 32, true)
-                    touch.x = x
-                    touch.y = y
-                    touch.send(done)
-                }
-                "up" -> if (touch != null && touch.x == x && touch.y == y) touch.release(done) else done(false)
-                "" -> {
-                    val endX = p.getInt("to_x") * sx
-                    val endY = p.getInt("to_y") * sy
-                    val path = at(x, y).apply { lineTo(endX, endY) }
-                    overlay.point(endX, endY, false, 200)
-                    dispatch(StrokeDescription(path, 0, 200), done)
-                }
-                else -> done(false)
-            }
-            else -> done(false)
+    suspend fun swipeNormalized(normX1: Int, normY1: Int, normX2: Int, normY2: Int): Boolean {
+        val (x1, y1) = toScreenPixels(normX1, normY1)
+        val (x2, y2) = toScreenPixels(normX2, normY2)
+        if (x1 == x2 && y1 == y2) return false
+        overlay.point(x1.toFloat(), y1.toFloat(), press = true)
+        overlay.point(x2.toFloat(), y2.toFloat(), press = false, travelMs = SWIPE_DURATION_MS)
+        val path = Path().apply {
+            moveTo(x1.toFloat(), y1.toFloat())
+            lineTo(x2.toFloat(), y2.toFloat())
         }
+        return dispatch(StrokeDescription(path, 0, SWIPE_DURATION_MS))
     }
 
-    private fun dispatch(stroke: StrokeDescription, done: (Boolean) -> Unit) {
+    private suspend fun dispatch(stroke: StrokeDescription): Boolean = suspendCancellableCoroutine { cont ->
         val gesture = GestureDescription.Builder().addStroke(stroke).build()
         val callback = object : AccessibilityService.GestureResultCallback() {
-            override fun onCompleted(description: GestureDescription) = done(true)
-            override fun onCancelled(description: GestureDescription) = done(false)
+            override fun onCompleted(description: GestureDescription) {
+                if (cont.isActive) cont.resume(true)
+            }
+
+            override fun onCancelled(description: GestureDescription) {
+                if (cont.isActive) cont.resume(false)
+            }
         }
-        val accepted = try { ax.dispatchGesture(gesture, callback, main) }
-        catch (e: RuntimeException) {
-            Log.w("Joyride", "Touch dispatch failed", e)
+        val accepted = try {
+            ax.dispatchGesture(gesture, callback, main)
+        } catch (e: RuntimeException) {
+            Log.w(TAG, "Touch dispatch failed", e)
             false
         }
-        if (!accepted) done(false)
+        if (!accepted && cont.isActive) cont.resume(false)
+    }
+
+    private companion object {
+        const val TAG = "PRNVAgent"
+        const val TAP_DURATION_MS = 45L
+        const val SWIPE_DURATION_MS = 260L
     }
 }

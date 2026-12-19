@@ -1,34 +1,37 @@
-// Adapted for Skydroid from nOS setup. Copyright 2026 Fun Limited Liability Company.
-// SPDX-License-Identifier: Apache-2.0
 package com.prnv.agent.art
 
 import android.animation.ValueAnimator
 import android.app.ActivityManager
 import android.content.Context
 import android.graphics.Color
-import android.graphics.Canvas
 import android.graphics.Outline
-import android.graphics.Paint
-import android.graphics.RadialGradient
-import android.graphics.Shader
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.graphics.text.LineBreaker
 import android.media.AudioManager
+import android.text.Editable
+import android.text.InputType
 import android.text.SpannableStringBuilder
 import android.text.Spanned
 import android.text.TextPaint
 import android.text.TextUtils
-import android.text.method.LinkMovementMethod
+import android.text.TextWatcher
 import android.text.style.CharacterStyle
 import android.view.Gravity
-import android.view.accessibility.AccessibilityNodeInfo
 import android.view.View
-import android.view.ViewOutlineProvider
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
+import android.view.ViewOutlineProvider
 import android.view.animation.OvershootInterpolator
-import android.widget.*
+import android.widget.Button
+import android.widget.EditText
+import android.widget.FrameLayout
+import android.widget.ImageButton
+import android.widget.ImageView
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.TextView
+import android.widget.VideoView
 import androidx.core.net.toUri
 import com.prnv.agent.AccessGuide
 import com.prnv.agent.R
@@ -37,10 +40,14 @@ import kotlin.math.roundToInt
 internal fun Context.dp(value: Int) = (resources.displayMetrics.density * value).roundToInt()
 private val ink = 0xffe6e6e6.toInt()
 private val muted = 0xffa1a1a6.toInt()
+private val surface = 0xff16161a.toInt()
+private val strokeColor = 0xff2e2e36.toInt()
+private val accentBlue = 0xff459dff.toInt()
+private val stopRed = 0xffb3261e.toInt()
 
 // MainActivity already accounts for the system bars and display cutout.
 private fun View.setPagePadding(top: Int = 0) {
-    val side = context.dp(30)
+    val side = context.dp(24)
     setPadding(side, top, side, context.dp(24))
 }
 
@@ -62,7 +69,7 @@ private fun Context.title(words: CharSequence) = label(words, 24, ink).apply {
     minimumHeight = lineHeight
 }
 
-private fun Context.pill(words: String, primary: Boolean = true, tap: () -> Unit) =
+private fun Context.pill(words: String, primary: Boolean = true, bgColor: Int? = null, tap: () -> Unit) =
     object : Button(this) {
         override fun setPressed(pressed: Boolean) {
             super.setPressed(pressed)
@@ -74,19 +81,19 @@ private fun Context.pill(words: String, primary: Boolean = true, tap: () -> Unit
     }.apply {
         text = words
         isAllCaps = false
-        textSize = 17f
+        textSize = 16f
         letterSpacing = 0f
         includeFontPadding = false
         gravity = Gravity.CENTER
         typeface = Typeface.create(Typeface.DEFAULT, 600, false)
-        minimumHeight = dp(60)
+        minimumHeight = dp(52)
         setPadding(dp(16), dp(12), dp(16), dp(12))
         filterTouchesWhenObscured = true
         stateListAnimator = null
-        setTextColor(if (primary) Color.BLACK else ink)
+        setTextColor(if (primary && bgColor == null) Color.BLACK else Color.WHITE)
         background = GradientDrawable().apply {
             cornerRadius = dp(100).toFloat()
-            setColor(if (primary) Color.WHITE else 0xff262626.toInt())
+            setColor(bgColor ?: if (primary) Color.WHITE else 0xff262626.toInt())
         }
         setOnClickListener { tap() }
     }
@@ -99,7 +106,26 @@ private fun Context.still() = ImageView(this).apply {
     importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
 }
 
-/** Keep the pouch, floor and landing point fixed while Joy's introduction fades in. */
+private fun Context.fieldBox(hintText: String, inputTypeFlags: Int, lines: Int = 1): EditText =
+    EditText(this).apply {
+        hint = hintText
+        setHintTextColor(0xff72727a.toInt())
+        setTextColor(Color.WHITE)
+        textSize = 15f
+        inputType = inputTypeFlags
+        maxLines = lines
+        minLines = if (lines > 1) 2 else 1
+        gravity = if (lines > 1) Gravity.TOP or Gravity.START else Gravity.CENTER_VERTICAL or Gravity.START
+        setPadding(dp(14), dp(12), dp(14), dp(12))
+        minimumHeight = dp(48)
+        background = GradientDrawable().apply {
+            cornerRadius = dp(14).toFloat()
+            setColor(surface)
+            setStroke(dp(1), strokeColor)
+        }
+    }
+
+/** Keep the pouch, floor and landing point fixed while Anisha's introduction fades in. */
 internal class WelcomeView(context: Context, opened: Boolean, private val next: () -> Unit) :
     LinearLayout(context), SkyView.Listener {
     private fun introLine(text: CharSequence) = context.title(text).apply {
@@ -107,7 +133,6 @@ internal class WelcomeView(context: Context, opened: Boolean, private val next: 
         accessibilityLiveRegion = ACCESSIBILITY_LIVE_REGION_POLITE
     }
 
-    // The nOS “Take me home.” highlight breathes from the tear dot's blue toward white.
     private val glow = object : CharacterStyle() {
         var light = 1f
 
@@ -120,9 +145,11 @@ internal class WelcomeView(context: Context, opened: Boolean, private val next: 
         }
     }
     private val greeting = introLine(context.getString(R.string.greeting))
-    private val description = introLine(SpannableStringBuilder()
-        .append("You can ask me to do anything on your phone and I can do it ")
-        .append("really, really fast.", glow, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE))
+    private val description = introLine(
+        SpannableStringBuilder()
+            .append(context.getString(R.string.welcome_desc_prefix))
+            .append(context.getString(R.string.welcome_desc_highlight), glow, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+    )
     private val pulse = ValueAnimator.ofFloat(1f, 0f).apply {
         duration = 1600L
         repeatMode = ValueAnimator.REVERSE
@@ -142,11 +169,11 @@ internal class WelcomeView(context: Context, opened: Boolean, private val next: 
         visibility = INVISIBLE
         addView(copy)
     }
-    private val hint = context.label("Drag the blue dot to open the package").apply {
+    private val hint = context.label(context.getString(R.string.welcome_hint)).apply {
         minimumHeight = context.dp(48)
         gravity = Gravity.CENTER_HORIZONTAL or Gravity.BOTTOM
     }
-    private val action = context.pill("Next", tap = next).apply { visibility = INVISIBLE }
+    private val action = context.pill(context.getString(R.string.next), tap = next).apply { visibility = INVISIBLE }
     private val still = context.still()
     private var art: SkyView? = null
     private var ready = false
@@ -157,8 +184,10 @@ internal class WelcomeView(context: Context, opened: Boolean, private val next: 
         override fun onLayout(changed: Boolean, l: Int, t: Int, r: Int, b: Int) {
             super.onLayout(changed, l, t, r, b)
             val gap = minOf(height / 10, context.dp(37))
-            val y = maxOf(height / 4 + gap, minOf((this@WelcomeView.height - greeting.lineHeight) / 2,
-                height - copy.height - gap))
+            val y = maxOf(
+                height / 4 + gap,
+                minOf((this@WelcomeView.height - greeting.lineHeight) / 2, height - copy.height - gap)
+            )
             words.layout(0, y, width, minOf(height - context.dp(10), y + copy.height))
             val size = minOf(context.dp(179), width / 2, y - gap)
             val bottom = y - gap
@@ -239,59 +268,77 @@ private fun Context.illustration(scene: SkyView.Scene) = FrameLayout(this).apply
     fun fallback() {
         removeAllViews()
         if (scene == SkyView.Scene.HOME) setBackgroundResource(R.drawable.widget_button)
-        val size = dp(if (scene == SkyView.Scene.HOME) 104 else 150)
-        val gravity = if (scene == SkyView.Scene.HOME) Gravity.TOP or Gravity.CENTER_HORIZONTAL else Gravity.CENTER
-        addView(still(), FrameLayout.LayoutParams(size, size, gravity).apply {
-            if (scene == SkyView.Scene.HOME) topMargin = dp(32)
-        })
+        val size = dp(if (scene == SkyView.Scene.HOME) 64 else 150)
+        val gravity = Gravity.CENTER
+        addView(still(), FrameLayout.LayoutParams(size, size, gravity))
     }
     if (supportsArt()) {
-        addView(SkyView(context, scene, object : SkyView.Listener {
-            override fun progress(motion: UnwrapMotion) {}
-            override fun failed() = fallback()
-        }), MATCH_PARENT, MATCH_PARENT)
+        addView(
+            SkyView(
+                context,
+                scene,
+                object : SkyView.Listener {
+                    override fun progress(motion: UnwrapMotion) {}
+                    override fun failed() = fallback()
+                }
+            ),
+            MATCH_PARENT,
+            MATCH_PARENT
+        )
     } else fallback()
 }
 
-/** The two account and access steps share nOS's title, interactive stage and footer. */
+/** Accessibility enable and restricted-settings help screen. */
 internal class SetupView(
-    context: Context, access: Boolean, back: () -> Unit, private val primary: () -> Unit, skip: () -> Unit
+    context: Context,
+    back: () -> Unit,
+    private val primary: () -> Unit,
+    skip: () -> Unit
 ) : LinearLayout(context) {
     private val heading = context.title("")
     private val detail = context.label("").apply { accessibilityLiveRegion = ACCESSIBILITY_LIVE_REGION_POLITE }
     private val action = context.pill("", tap = primary)
-    private val later = context.pill("Skip for now", false, skip)
+    private val later = context.pill(context.getString(R.string.skip_for_now), false, tap = skip)
     private val center: FrameLayout
 
     init {
         orientation = VERTICAL
         setPagePadding(top = context.dp(4))
-        addView(ImageButton(context).apply {
-            setImageResource(R.drawable.back)
-            contentDescription = "Back"
-            background = null
-            setOnClickListener { back() }
-        }, LayoutParams(context.dp(48), context.dp(48)).apply { marginStart = -context.dp(18) })
+        addView(
+            ImageButton(context).apply {
+                setImageResource(R.drawable.back)
+                contentDescription = context.getString(R.string.back)
+                background = null
+                setOnClickListener { back() }
+            },
+            LayoutParams(context.dp(48), context.dp(48)).apply { marginStart = -context.dp(12) }
+        )
         addView(heading, MATCH_PARENT, WRAP_CONTENT)
-        val kind = if (access) SkyView.Scene.ACCESS else SkyView.Scene.SIGN_IN
         center = object : FrameLayout(context) {
             override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
                 super.onMeasure(widthMeasureSpec, heightMeasureSpec)
                 if (getChildAt(0) is VideoView || getChildAt(0) is GalaxyGuideView) return
-                val side = minOf(context.dp(if (access) 344 else 280), measuredWidth, measuredHeight)
+                val side = minOf(context.dp(344), measuredWidth, measuredHeight)
                 val exact = MeasureSpec.makeMeasureSpec(side, MeasureSpec.EXACTLY)
                 getChildAt(0).measure(exact, exact)
             }
         }
-        center.addView(context.illustration(kind), FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT, Gravity.CENTER))
+        center.addView(
+            context.illustration(SkyView.Scene.ACCESS),
+            FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT, Gravity.CENTER)
+        )
         addView(center, LayoutParams(MATCH_PARENT, context.dp(180), 1f))
         addView(detail, LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = context.dp(20) })
         addView(action, MATCH_PARENT, WRAP_CONTENT)
         addView(later, LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(12) })
     }
 
-    fun showAccessHelp(retrying: Boolean, appInfo: () -> Unit, guide: () -> Unit,
-                       profile: AccessGuide = AccessGuide.ANDROID) {
+    fun showAccessHelp(
+        retrying: Boolean,
+        appInfo: () -> Unit,
+        guide: () -> Unit,
+        profile: AccessGuide = AccessGuide.ANDROID
+    ) {
         detail.setTextColor(ink)
         detail.textSize = 17f
         val galaxy = profile != AccessGuide.ANDROID
@@ -305,13 +352,19 @@ internal class SetupView(
         if (retrying) {
             if (artwork is VideoView || artwork is GalaxyGuideView) {
                 center.removeAllViews()
-                center.addView(context.illustration(SkyView.Scene.ACCESS),
-                    FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT, Gravity.CENTER))
+                center.addView(
+                    context.illustration(SkyView.Scene.ACCESS),
+                    FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT, Gravity.CENTER)
+                )
             }
             val retry = if (galaxy) context.getString(R.string.galaxy_retry, controls)
-                else TextUtils.expandTemplate(context.getText(R.string.retry_help), controls)
-            show(context.getString(R.string.retry_title), retry,
-                context.getString(R.string.open_accessibility), canSkip = true)
+            else TextUtils.expandTemplate(context.getText(R.string.retry_help), controls)
+            show(
+                context.getString(R.string.retry_title),
+                retry,
+                context.getString(R.string.open_accessibility),
+                canSkip = true
+            )
             action.setOnClickListener { primary() }
             later.setText(R.string.still_blocked)
             later.setOnClickListener { guide() }
@@ -320,133 +373,75 @@ internal class SetupView(
                 center.removeAllViews()
                 center.addView(GalaxyGuideView(context, profile), MATCH_PARENT, MATCH_PARENT)
             }
-            show(context.getString(R.string.access_help_title), context.getString(R.string.galaxy_help, controls),
-                context.getString(R.string.open_app_info), canSkip = true)
+            show(
+                context.getString(R.string.access_help_title),
+                context.getString(R.string.galaxy_help, controls),
+                context.getString(R.string.open_app_info),
+                canSkip = true
+            )
             action.setOnClickListener { appInfo() }
             later.setText(R.string.open_accessibility)
             later.setOnClickListener { primary() }
         } else {
             if (artwork !is VideoView) addGuideVideo()
-            show(context.getString(R.string.access_help_title), context.getText(R.string.access_help),
-                context.getString(R.string.open_app_info))
+            show(
+                context.getString(R.string.access_help_title),
+                context.getText(R.string.access_help),
+                context.getString(R.string.open_app_info)
+            )
             action.setOnClickListener { appInfo() }
         }
     }
 
     private fun addGuideVideo() {
         center.removeAllViews()
-        center.addView(object : VideoView(context) {
-            override fun onVisibilityAggregated(isVisible: Boolean) {
-                super.onVisibilityAggregated(isVisible)
-                if (isVisible) start() else pause()
-            }
-        }.apply {
-            importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
-            outlineProvider = object : ViewOutlineProvider() {
-                override fun getOutline(view: View, outline: Outline) {
-                    outline.setRoundRect(0, 0, view.width, view.height, context.dp(20).toFloat())
+        center.addView(
+            object : VideoView(context) {
+                override fun onVisibilityAggregated(isVisible: Boolean) {
+                    super.onVisibilityAggregated(isVisible)
+                    if (isVisible) start() else pause()
                 }
-            }
-            clipToOutline = true
-            setAudioFocusRequest(AudioManager.AUDIOFOCUS_NONE)
-            setOnPreparedListener { it.isLooping = true }
-            setOnErrorListener { _, _, _ ->
-                // Keep the written instructions and Settings shortcut usable.
-                visibility = GONE
-                true
-            }
-            setVideoURI("android.resource://${context.packageName}/${R.raw.allow_restricted_settings}".toUri())
-        }, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.CENTER))
+            }.apply {
+                importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
+                outlineProvider = object : ViewOutlineProvider() {
+                    override fun getOutline(view: View, outline: Outline) {
+                        outline.setRoundRect(0, 0, view.width, view.height, context.dp(20).toFloat())
+                    }
+                }
+                clipToOutline = true
+                setAudioFocusRequest(AudioManager.AUDIOFOCUS_NONE)
+                setOnPreparedListener { it.isLooping = true }
+                setOnErrorListener { _, _, _ ->
+                    visibility = GONE
+                    true
+                }
+                setVideoURI("android.resource://${context.packageName}/${R.raw.allow_restricted_settings}".toUri())
+            },
+            FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.CENTER)
+        )
     }
 
-    fun show(title: String, body: CharSequence, button: String, canSkip: Boolean = false, busy: Boolean = false) {
+    fun show(title: String, body: CharSequence, button: String, canSkip: Boolean = false) {
         heading.text = title
         detail.text = body
         action.text = button
-        action.isEnabled = !busy
-        action.alpha = if (busy) .6f else 1f
+        action.isEnabled = true
+        action.alpha = 1f
         later.visibility = if (canSkip) VISIBLE else GONE
     }
 }
 
-/** Reuse the setup artwork and controls, with a small lock attached to Joy. */
-private class PrnvAccessView(context: Context, switch: () -> Unit) :
-    LinearLayout(context) {
-    private val title = context.title("")
-    private val detail = context.label("").apply {
-        accessibilityLiveRegion = ACCESSIBILITY_LIVE_REGION_POLITE
-        setLinkTextColor(0xff67b3ff.toInt())
-        movementMethod = LinkMovementMethod.getInstance()
-    }
-    private val action = context.pill(context.getString(R.string.switch_account), tap = switch)
+/** Command, API key, model name, Start/Stop controls, and live status line. */
+internal class HomeView(
+    context: Context,
+    private val onStart: (command: String, apiKey: String, model: String) -> Unit,
+    private val onStop: () -> Unit,
+    private val onSaveConfig: (command: String, apiKey: String, model: String) -> Unit,
+    private val onOpenAccessibility: () -> Unit,
+    options: (View) -> Unit
+) : LinearLayout(context) {
+    private var suppressWatchers = false
 
-    init {
-        orientation = VERTICAL
-        gravity = Gravity.CENTER_HORIZONTAL
-        setPadding(context.dp(30), 0, context.dp(30), 0)
-        val side = context.dp(204)
-        addView(AccessArt(context), side, side)
-        addView(title, MATCH_PARENT, WRAP_CONTENT)
-        addView(detail, LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(10) })
-        addView(action, LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply {
-            topMargin = context.dp(24)
-            action.setPadding(context.dp(28), context.dp(12), context.dp(28), context.dp(12))
-        })
-    }
-
-    fun show(signing: Boolean, finishing: Boolean, canResume: Boolean, error: String?) {
-        title.setText(if (signing) R.string.switch_account else R.string.skydive_access_title)
-        detail.text = when {
-            signing && !finishing -> "Finish sign-in in your browser, then return here."
-            signing || !error.isNullOrEmpty() -> error
-            else -> context.getText(R.string.skydive_access_detail)
-        }
-        detail.visibility = if (detail.text.isEmpty()) GONE else VISIBLE
-        action.text = when {
-            finishing -> "Finishing sign-in…"
-            !signing -> context.getString(R.string.switch_account)
-            canResume -> "Continue sign-in"
-            else -> "Opening sign-in…"
-        }
-        action.isEnabled = !signing || canResume
-        action.alpha = if (action.isEnabled) 1f else .6f
-    }
-}
-
-private class AccessArt(context: Context) : View(context) {
-    private val joy = requireNotNull(context.getDrawable(R.drawable.cursor)).apply { setBounds(53, 61, 175, 183) }
-    private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
-    private val glow = RadialGradient(120f, 120f, 120f, 0x663678ff, Color.TRANSPARENT, Shader.TileMode.CLAMP)
-
-    override fun onDraw(canvas: Canvas) = with(canvas) {
-        save()
-        scale(this@AccessArt.width / 240f, this@AccessArt.height / 240f)
-        paint.style = Paint.Style.FILL
-        paint.shader = glow
-        drawCircle(120f, 120f, 120f, paint)
-        paint.shader = null
-        save()
-        rotate(-9f, 114f, 122f)
-        joy.draw(this)
-        restore()
-        paint.color = 0xff408bff.toInt()
-        drawCircle(159f, 153f, 25f, paint)
-        paint.color = Color.WHITE
-        drawRoundRect(149f, 150f, 169f, 165f, 4f, 4f, paint)
-        paint.strokeWidth = 3.6f
-        paint.style = Paint.Style.STROKE
-        drawRoundRect(153f, 141f, 165f, 158f, 6f, 6f, paint)
-        restore()
-    }
-}
-
-internal class HomeView(context: Context, start: () -> Unit, options: (View) -> Unit, discord: () -> Unit) :
-    FrameLayout(context) {
-    private val art = context.illustration(SkyView.Scene.HOME)
-    private val control = FrameLayout(context)
-    private var access: PrnvAccessView? = null
-    private val footer = LinearLayout(context)
-    private val status = context.label("").apply { accessibilityLiveRegion = ACCESSIBILITY_LIVE_REGION_POLITE }
     private val menu = ImageButton(context).apply {
         setImageResource(R.drawable.more)
         setBackgroundResource(R.drawable.more_background)
@@ -454,127 +449,278 @@ internal class HomeView(context: Context, start: () -> Unit, options: (View) -> 
         filterTouchesWhenObscured = true
         setOnClickListener { options(it) }
     }
-    private val button = object : Button(context) {
-        override fun onInitializeAccessibilityNodeInfo(info: AccessibilityNodeInfo) {
-            super.onInitializeAccessibilityNodeInfo(info)
-            if (isLongClickable) info.addAction(AccessibilityNodeInfo.AccessibilityAction(
-                AccessibilityNodeInfo.ACTION_LONG_CLICK, context.getString(R.string.more_options)))
-        }
 
-        override fun setPressed(pressed: Boolean) {
-            super.setPressed(pressed)
-            val scale = if (pressed) .94f else 1f
-            (parent as? View)?.animate()?.scaleX(scale)?.scaleY(scale)
-                ?.setInterpolator(if (pressed) null else OvershootInterpolator())
-                ?.setDuration(if (pressed) 80 else 240)?.start()
+    private val accessBanner = TextView(context).apply {
+        textSize = 14f
+        setTextColor(0xffffb4ab.toInt())
+        gravity = Gravity.CENTER_VERTICAL
+        minimumHeight = context.dp(48)
+        setPadding(context.dp(14), context.dp(10), context.dp(14), context.dp(10))
+        background = GradientDrawable().apply {
+            cornerRadius = context.dp(12).toFloat()
+            setColor(0xff2c1517.toInt())
+            setStroke(context.dp(1), 0xff5e282d.toInt())
         }
+        setOnClickListener { onOpenAccessibility() }
+        visibility = GONE
+    }
+
+    private val commandField = context.fieldBox(
+        context.getString(R.string.command_hint),
+        InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES,
+        lines = 4
+    )
+
+    private val apiKeyField = context.fieldBox(
+        context.getString(R.string.api_key_hint),
+        InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD,
+        lines = 1
+    )
+
+    private val modelField = context.fieldBox(
+        context.getString(R.string.model_hint),
+        InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD,
+        lines = 1
+    )
+
+    private val startButton = context.pill(context.getString(R.string.start_agent), primary = true) {
+        onStart(
+            commandField.text.toString(),
+            apiKeyField.text.toString(),
+            modelField.text.toString()
+        )
     }.apply {
-        background = null
-        isAllCaps = false
-        letterSpacing = -.02f
-        includeFontPadding = false
-        stateListAnimator = null
-        setTextColor(Color.WHITE)
-        textSize = 23f
-        typeface = Typeface.create(Typeface.DEFAULT, 600, false)
-        gravity = Gravity.CENTER_HORIZONTAL or Gravity.BOTTOM
-        setPadding(0, 0, 0, context.dp(32))
-        filterTouchesWhenObscured = true
-        setOnClickListener { start() }
-        setOnLongClickListener { options(menu); true }
+        contentDescription = context.getString(R.string.start_session_desc)
+    }
+
+    private val stopButton = context.pill(
+        context.getString(R.string.stop_agent),
+        primary = false,
+        bgColor = stopRed
+    ) { onStop() }.apply {
+        contentDescription = context.getString(R.string.stop_session)
+    }
+
+    private val statusLine = TextView(context).apply {
+        textSize = 14f
+        setTextColor(ink)
+        setLineSpacing(context.dp(2).toFloat(), 1f)
+        accessibilityLiveRegion = ACCESSIBILITY_LIVE_REGION_POLITE
+        setPadding(context.dp(14), context.dp(12), context.dp(14), context.dp(12))
+        background = GradientDrawable().apply {
+            cornerRadius = context.dp(14).toFloat()
+            setColor(surface)
+            setStroke(context.dp(1), strokeColor)
+        }
+    }
+
+    private val widgetOffer = TextView(context).apply {
+        setText(R.string.add_widget)
+        textSize = 14f
+        setTextColor(accentBlue)
+        gravity = Gravity.CENTER
+        minimumHeight = context.dp(48)
+        visibility = GONE
     }
 
     init {
-        val size = context.dp(204)
-        addView(menu, LayoutParams(context.dp(48), context.dp(48), Gravity.TOP or Gravity.END).apply {
-            topMargin = context.dp(8)
-            marginEnd = context.dp(14)
-        })
-        control.addView(art, MATCH_PARENT, MATCH_PARENT)
-        control.addView(button, MATCH_PARENT, MATCH_PARENT)
-        addView(control, LayoutParams(size, size, Gravity.CENTER))
-        status.setPadding(context.dp(20), 0, context.dp(20), 0)
-        addView(status, MATCH_PARENT, WRAP_CONTENT)
-        footer.apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER_HORIZONTAL
-            setPagePadding()
-            addView(context.label("Join our Discord", color = ink, weight = 600).apply {
-                setCompoundDrawablesRelativeWithIntrinsicBounds(0, 0, R.drawable.external, 0)
-                compoundDrawablePadding = context.dp(4)
-                minimumHeight = context.dp(48)
-                setOnClickListener { discord() }
-            }, WRAP_CONTENT, WRAP_CONTENT)
-            addView(context.label(context.getText(R.string.home_credit), size = 14).apply {
-                // Match the bottom baseline of the standard setup captions.
-                setLastBaselineToBottomHeight(status.paint.fontMetricsInt.descent)
-                setLinkTextColor(ink)
-                movementMethod = LinkMovementMethod.getInstance()
-            })
+        orientation = VERTICAL
+        setPagePadding(top = context.dp(12))
+
+        val header = LinearLayout(context).apply {
+            orientation = HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            addView(
+                context.still(),
+                LayoutParams(context.dp(36), context.dp(36)).apply { marginEnd = context.dp(10) }
+            )
+            addView(
+                LinearLayout(context).apply {
+                    orientation = VERTICAL
+                    addView(
+                        TextView(context).apply {
+                            text = context.getString(R.string.app_name)
+                            textSize = 20f
+                            setTextColor(Color.WHITE)
+                            typeface = Typeface.create(Typeface.DEFAULT, 700, false)
+                            isAccessibilityHeading = true
+                        },
+                        WRAP_CONTENT,
+                        WRAP_CONTENT
+                    )
+                    addView(
+                        TextView(context).apply {
+                            text = context.getString(R.string.voice_greeting)
+                            textSize = 13f
+                            setTextColor(muted)
+                        },
+                        WRAP_CONTENT,
+                        WRAP_CONTENT
+                    )
+                },
+                LayoutParams(0, WRAP_CONTENT, 1f)
+            )
+            addView(menu, LayoutParams(context.dp(48), context.dp(48)))
         }
-        addView(footer, LayoutParams(MATCH_PARENT, WRAP_CONTENT, Gravity.BOTTOM))
+        addView(header, MATCH_PARENT, WRAP_CONTENT)
+
+        addView(
+            accessBanner,
+            LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(16) }
+        )
+
+        addView(
+            sectionLabel(R.string.command_label),
+            LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(18) }
+        )
+        addView(
+            commandField,
+            LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(6) }
+        )
+
+        // API key and model name side by side.
+        val configRow = LinearLayout(context).apply {
+            orientation = HORIZONTAL
+            addView(
+                LinearLayout(context).apply {
+                    orientation = VERTICAL
+                    addView(sectionLabel(R.string.api_key_label), MATCH_PARENT, WRAP_CONTENT)
+                    addView(
+                        apiKeyField,
+                        LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(6) }
+                    )
+                },
+                LayoutParams(0, WRAP_CONTENT, 1.35f).apply { marginEnd = context.dp(10) }
+            )
+            addView(
+                LinearLayout(context).apply {
+                    orientation = VERTICAL
+                    addView(sectionLabel(R.string.model_label), MATCH_PARENT, WRAP_CONTENT)
+                    addView(
+                        modelField,
+                        LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(6) }
+                    )
+                },
+                LayoutParams(0, WRAP_CONTENT, 1f)
+            )
+        }
+        addView(
+            configRow,
+            LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(14) }
+        )
+
+        addView(
+            TextView(context).apply {
+                text = context.getString(R.string.sharing_notice)
+                textSize = 12f
+                setTextColor(muted)
+                setLineSpacing(context.dp(2).toFloat(), 1f)
+            },
+            LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(10) }
+        )
+
+        val buttonsRow = LinearLayout(context).apply {
+            orientation = HORIZONTAL
+            addView(
+                startButton,
+                LayoutParams(0, WRAP_CONTENT, 1f).apply { marginEnd = context.dp(10) }
+            )
+            addView(
+                stopButton,
+                LayoutParams(0, WRAP_CONTENT, 1f)
+            )
+        }
+        addView(
+            buttonsRow,
+            LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(18) }
+        )
+
+        addView(
+            statusLine,
+            LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(16) }
+        )
+
+        addView(
+            widgetOffer,
+            LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(8) }
+        )
+
+        addView(
+            View(context),
+            LayoutParams(MATCH_PARENT, 0, 1f)
+        )
+
+        addView(
+            context.label(context.getString(R.string.home_credit), size = 13).apply {
+                setPadding(0, context.dp(12), 0, 0)
+            },
+            MATCH_PARENT,
+            WRAP_CONTENT
+        )
+
+        val watcher = object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
+            override fun afterTextChanged(s: Editable?) {
+                if (!suppressWatchers) {
+                    onSaveConfig(
+                        commandField.text.toString(),
+                        apiKeyField.text.toString(),
+                        modelField.text.toString()
+                    )
+                }
+            }
+        }
+        commandField.addTextChangedListener(watcher)
+        apiKeyField.addTextChangedListener(watcher)
+        modelField.addTextChangedListener(watcher)
     }
 
-    // Keep the button centered unless the footer or a multi-line error would overlap it.
-    override fun onMeasure(widthSpec: Int, heightSpec: Int) {
-        super.onMeasure(widthSpec, heightSpec)
-        val required = (access?.measuredHeight ?: control.measuredHeight) +
-            (if (access == null) status.measuredHeight else 0) + footer.measuredHeight + context.dp(96)
-        if (measuredHeight < required) super.onMeasure(widthSpec, MeasureSpec.makeMeasureSpec(required, MeasureSpec.EXACTLY))
+    private fun sectionLabel(resId: Int) = TextView(context).apply {
+        text = context.getString(resId)
+        textSize = 13f
+        setTextColor(muted)
+        typeface = Typeface.create(Typeface.DEFAULT, 600, false)
     }
 
-    override fun onLayout(changed: Boolean, l: Int, t: Int, r: Int, b: Int) {
-        super.onLayout(changed, l, t, r, b)
-        access?.let {
-            // Center the visible artwork and controls between the menu and footer.
-            // The top 52dp of Joy's illustration is just the glow.
-            val top = (menu.bottom + footer.top - it.height - context.dp(52)) / 2
-            it.offsetTopAndBottom(top - it.top)
-            return
-        }
-        val room = footer.top - status.measuredHeight - context.dp(32)
-        control.offsetTopAndBottom(minOf(0, room - control.bottom))
-        status.offsetTopAndBottom(control.bottom + context.dp(16) - status.top)
+    fun setInitialValues(command: String, apiKey: String, model: String) {
+        suppressWatchers = true
+        commandField.setText(command)
+        apiKeyField.setText(apiKey)
+        modelField.setText(model)
+        suppressWatchers = false
     }
 
-    fun showAccount(signing: Boolean, finishing: Boolean, canResume: Boolean, error: String?, switch: () -> Unit) {
-        control.visibility = GONE
-        status.visibility = GONE
-        menu.visibility = if (signing) INVISIBLE else VISIBLE
-        val panel = access ?: PrnvAccessView(context, switch).also {
-            access = it
-            addView(it, LayoutParams(MATCH_PARENT, WRAP_CONTENT, Gravity.CENTER))
-        }
-        panel.show(signing, finishing, canResume, error)
-    }
+    fun show(
+        live: Boolean,
+        pending: Boolean,
+        controlsEnabled: Boolean,
+        message: String,
+        addWidget: (() -> Unit)? = null
+    ) {
+        val busy = live || pending
+        startButton.isEnabled = !busy
+        startButton.alpha = if (busy) 0.45f else 1f
+        stopButton.isEnabled = busy
+        stopButton.alpha = if (busy) 1f else 0.45f
+        commandField.isEnabled = !busy
+        apiKeyField.isEnabled = !busy
+        modelField.isEnabled = !busy
 
-    fun show(live: Boolean, pending: Boolean, message: String, addWidget: (() -> Unit)? = null) {
-        access?.let {
-            removeView(it)
-            access = null
-            control.visibility = VISIBLE
-        }
-        (art.getChildAt(0) as? SkyView)?.setLive(live)
-        button.text = if (live) "Stop" else "Start"
-        button.contentDescription = context.getString(if (live) R.string.stop_session else R.string.start_voice)
-        button.isEnabled = live || !pending
-        button.isLongClickable = !live && !pending
-        menu.visibility = if (live || pending) INVISIBLE else VISIBLE
-        if (addWidget != null && !live && !pending && message.isEmpty()) {
-            status.setText(R.string.add_widget)
-            status.setTextColor(0xff67b3ff.toInt())
-            status.minimumHeight = context.dp(48)
-            status.setOnClickListener { addWidget() }
-            status.isFocusable = true
-            status.visibility = VISIBLE
+        if (!controlsEnabled) {
+            accessBanner.text = "${context.getString(R.string.error_access_off)} Tap to enable."
+            accessBanner.visibility = VISIBLE
         } else {
-            status.setOnClickListener(null)
-            status.isClickable = false
-            status.isFocusable = false
-            status.minimumHeight = 0
-            status.setTextColor(muted)
-            status.text = message
-            status.visibility = if (message.isEmpty()) GONE else VISIBLE
+            accessBanner.visibility = GONE
+        }
+
+        statusLine.text = message.ifBlank { context.getString(R.string.status_idle) }
+        if (addWidget != null && !busy) {
+            widgetOffer.visibility = VISIBLE
+            widgetOffer.setOnClickListener { addWidget() }
+        } else {
+            widgetOffer.visibility = GONE
+            widgetOffer.setOnClickListener(null)
         }
     }
 }

@@ -125,4 +125,37 @@ internal object PrnvEditor {
             connection.sendKeyEvent(KeyEvent(now, now, action, code, 0, meta))
         return true
     }
+
+    sealed class TypeResult {
+        data object Ok : TypeResult()
+        data object SensitiveField : TypeResult()
+        data class Failed(val reason: String) : TypeResult()
+    }
+
+    fun typeText(ax: PrnvWindows, text: String): TypeResult {
+        if (text.isEmpty() || text.length > 8192) return TypeResult.Failed("Text length invalid.")
+        val node = ax.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+            ?: return TypeResult.Failed("No text field is focused.")
+        if (!node.refresh() || !node.isEnabled || !node.isEditable) {
+            return TypeResult.Failed("Focused field is not editable.")
+        }
+        if (AgentSafety.isSensitiveNode(node)) {
+            return TypeResult.SensitiveField
+        }
+        val ime = ax.inputMethod
+        val info = ime?.currentInputEditorInfo
+        if (info != null && (sensitive(info.inputType) || AgentSafety.isSensitiveText(info.hintText))) {
+            return TypeResult.SensitiveField
+        }
+        val connection = if (info != null && ime.currentInputStarted) ime.currentInputConnection else null
+        if (connection != null) {
+            connection.commitText(text, 1, null)
+            return TypeResult.Ok
+        }
+        val args = Bundle().apply {
+            putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
+        }
+        val ok = node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+        return if (ok) TypeResult.Ok else TypeResult.Failed("Field rejected ACTION_SET_TEXT.")
+    }
 }

@@ -44,7 +44,7 @@ class StartWidget : AppWidgetProvider() {
                 AppWidgetManager.getInstance(context).updateAppWidget(provider, views(context))
             } catch (e: RuntimeException) {
                 // The launcher must never prevent a session from starting or stopping.
-                Log.w("Joyride", "Could not update the home screen widget", e)
+                Log.w("PRNVAgent", "Could not update the home screen widget", e)
             }
         }
 

@@ -139,7 +139,7 @@ internal class PrnvPointer(context: Context) : FrameLayout(context) {
         super.onLayout(changed, l, t, r, b)
         val bubble = greeting ?: return
         if (bubble.visibility == VISIBLE) {
-            // Align the middle of the bubble with Joy's eyes, including wrapped text.
+            // Align the middle of the bubble with Anisha's eyes, including wrapped text.
             val top = (cursor.y + 17*d - bubble.height / 2f).roundToInt()
             bubble.offsetTopAndBottom(top - bubble.top)
         }
@@ -150,7 +150,7 @@ internal class PrnvPointer(context: Context) : FrameLayout(context) {
         // Show connection status before Home is ready without enabling input.
         if (cursor.alpha == 0f) {
             val last = destination
-            // Park Joy just left of center, with the eyes one-third down the screen.
+            // Park Anisha just left of center, with the eyes one-third down the screen.
             val startX = width * .38f - cursor.measuredWidth / 2f + cursor.pivotX
             val startY = height / 3f - 17*d + cursor.pivotY
             move(last?.x ?: startX, last?.y ?: startY, false, 0)

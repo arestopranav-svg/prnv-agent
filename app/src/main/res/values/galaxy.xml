@@ -1,5 +1,5 @@
 <resources>
-    <string name="galaxy_hint">Installed apps → %1$s\nBlocked? Return to Joyride.</string>
+    <string name="galaxy_hint">Installed apps → %1$s\nBlocked? Return to PRNV Agent.</string>
     <string name="galaxy_help">If Android showed a restriction warning, go to App info → ⋮ → Allow restricted settings.\nIn Accessibility, open Installed apps → %1$s and use the top switch.</string>
     <string name="galaxy_warning_only">Only if blocked</string>
     <string name="galaxy_retry">Scroll to Installed apps and find %1$s. Turn on the top switch, then review the prompt.</string>

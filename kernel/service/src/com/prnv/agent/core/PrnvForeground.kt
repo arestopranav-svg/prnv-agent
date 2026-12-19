@@ -1,216 +1,411 @@
 package com.prnv.agent.core
 
 import android.accessibilityservice.AccessibilityService
-import android.app.*
-import android.content.*
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.content.res.Configuration
 import android.graphics.Rect
-import android.os.*
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
 import android.view.WindowManager
+import android.view.accessibility.AccessibilityNodeInfo
 import android.widget.Toast
+import com.prnv.agent.AgentConfig
 import com.prnv.agent.MainActivity
 import com.prnv.agent.R
 import com.prnv.agent.StartWidget
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import org.json.JSONObject
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
-class PrnvForeground : android.app.Service() {
+/** Runs the user-initiated 15-step screenshot -> Gemini -> safety -> single-action loop. */
+class PrnvForeground : Service() {
     companion object {
+        const val ACTION_STOP = "com.prnv.agent.STOP"
+        const val EXTRA_COMMAND = "command"
+        private const val CHANNEL_ID = "agent_session"
+        private const val NOTIFICATION_ID = 1
+        private const val MAX_STEPS = 15
+        private const val STEP_DELAY_MS = 800L
+        private const val START_SETTLE_MS = 600L
+        private const val ANNOUNCEMENT_MS = 2_400L
+        private const val TAG = "PRNVAgent"
+
         private val current = MutableStateFlow<PrnvForeground?>(null)
         val session = current.asStateFlow()
         val active get() = current.value
     }
+
     private val main = Handler(Looper.getMainLooper())
-    private val timing by lazy { JSONObject(assets.open("skydive/timing.json").bufferedReader()
-        .use { it.readText() }) }
-    private val transport get() = timing.getJSONObject("transport")
-    val handshake get() = transport.getInt("skydiveHandshakeMs")
-    private val deadline = Runnable { end("Connection timed out") }
-    private val start = SystemClock.elapsedRealtime()
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val gemini = GeminiClient()
+    private var loopJob: Job? = null
     private lateinit var ax: PrnvWindows
     private lateinit var screen: Rect
     private var controls: PrnvOverlays? = null
     private var gesture: PrnvGesture? = null
-    private var peer: PrnvPeer? = null
-    private var target: PrnvWindows.Target? = null
-    private var serial = 0L
-    private var w = 0
-    private var h = 0
-    private var count = 0
-    // Use the encoder clock. Main-thread delivery can batch several callbacks.
-    private var secondStart = 0L
-    private var inSecond = 0
-    private var peak = 0
-    @Volatile var generation = -1L
-        private set
+    private var ending = false
+
     private val locked = object : BroadcastReceiver() {
-        override fun onReceive(context: Context, intent: Intent) = end("Screen locked")
+        override fun onReceive(context: Context, intent: Intent) {
+            end(getString(R.string.error_screen_locked), showToast = true)
+        }
     }
+
+    private var receiverRegistered = false
+
     override fun onBind(intent: Intent?) = null
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == "stop") { end(); stopSelf(); return START_NOT_STICKY }
+        if (intent?.action == ACTION_STOP) {
+            end(getString(R.string.status_stopped))
+            stopSelf()
+            return START_NOT_STICKY
+        }
         if (active != null) return START_NOT_STICKY
-        val projection = intent?.getParcelableExtra("projection", Intent::class.java)
-        val task = intent?.getStringExtra("task")
+
         val access = PrnvWindows.instance
-        if (access == null || task == null || projection == null) { stopSelf(); return START_NOT_STICKY }
+        if (access == null) {
+            failEarly(getString(R.string.error_access_off))
+            return START_NOT_STICKY
+        }
+        val config = AgentConfig(this)
+        val command = intent?.getStringExtra(EXTRA_COMMAND)?.trim().takeUnless { it.isNullOrEmpty() }
+            ?: config.lastCommand.trim()
+        val apiKey = config.apiKey
+        val model = config.model
+
+        when {
+            command.isEmpty() -> { failEarly(getString(R.string.error_no_command)); return START_NOT_STICKY }
+            apiKey.isEmpty() -> { failEarly(getString(R.string.error_no_key)); return START_NOT_STICKY }
+            model.isEmpty() -> { failEarly(getString(R.string.error_no_model)); return START_NOT_STICKY }
+            !hasNetwork() -> { failEarly(getString(R.string.error_no_internet)); return START_NOT_STICKY }
+            !access.isScreenUnlocked() -> { failEarly(getString(R.string.error_screen_locked)); return START_NOT_STICKY }
+        }
+
         ax = access
         ax.dismissEndAlert()
-        val manager = getSystemService(NotificationManager::class.java)!!
-        manager.createNotificationChannel(NotificationChannel("session", getString(R.string.app_name), NotificationManager.IMPORTANCE_LOW))
-        val stop = PendingIntent.getService(this, 0, Intent(this, javaClass).setAction("stop"), PendingIntent.FLAG_IMMUTABLE)
-        val note = Notification.Builder(this, "session").setSmallIcon(R.drawable.notification_cursor)
-            .setContentTitle(getString(R.string.session_active)).setContentText("Tap to stop sharing and control")
-            .setContentIntent(stop).setOngoing(true).build()
-        val audio = if (task.isEmpty()) ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE else 0
-        startForeground(1, note, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION or audio)
+        ensureChannel()
+        val note = buildNotification(getString(R.string.status_starting))
+        startForeground(NOTIFICATION_ID, note, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
         current.value = this
+        ending = false
         registerReceiver(locked, IntentFilter(Intent.ACTION_SCREEN_OFF), RECEIVER_NOT_EXPORTED)
+        receiverRegistered = true
+
         try {
-            screen = ax.getSystemService(WindowManager::class.java)!!.maximumWindowMetrics.bounds
-            controls = PrnvOverlays(ax, timing.getJSONObject("overlay").getLong("announcementMs"))
-            gesture = PrnvGesture(ax, screen, controls!!, timing.getJSONObject("input").getLong("skydiveHoldMs"))
-            MainActivity.update(getString(R.string.connecting))
+            screen = Rect(ax.getSystemService(WindowManager::class.java)!!.maximumWindowMetrics.bounds)
+            controls = PrnvOverlays(ax, ANNOUNCEMENT_MS).also {
+                it.connected(voice = false)
+                it.targetChanged(true)
+            }
+            gesture = PrnvGesture(ax, screen, controls!!)
+            MainActivity.update(getString(R.string.status_starting))
             StartWidget.refresh(this)
-            check(ax.performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME))
-            peer = PrnvPeer(this, task, projection, captureSize()).also { it.start() }
-            main.postDelayed(deadline, handshake.toLong())
-            main.postDelayed({ end(getString(R.string.pill_timeout), timedOut = true) },
-                transport.getLong("skydiveCallMs"))
-        } catch (_: Exception) { end("Could not start screen sharing. Check app control and try again.") }
+        } catch (e: RuntimeException) {
+            Log.w(TAG, "Failed to initialize overlay", e)
+            end("Could not start overlay: ${e.javaClass.simpleName}", showToast = true)
+            return START_NOT_STICKY
+        }
+
+        loopJob = serviceScope.launch {
+            runLoop(command, apiKey, model)
+        }
         return START_NOT_STICKY
     }
 
-    fun connected(voice: Boolean) {
-        if (active !== this) return
-        main.removeCallbacks(deadline)
-        controls?.connected(voice)
-        MainActivity.update(getString(if (voice) R.string.listening else R.string.working))
-        observe()
-        Log.i("Joyride", "Connected in ${SystemClock.elapsedRealtime()-start} ms")
+    private fun failEarly(message: String) {
+        MainActivity.update(message)
+        Toast.makeText(this, message, Toast.LENGTH_LONG).show()
+        stopSelf()
     }
 
-    private fun captureSize() = PrnvVideo.captureSize(screen.width(), screen.height())
+    private fun hasNetwork(): Boolean {
+        val cm = getSystemService(ConnectivityManager::class.java) ?: return false
+        val network = cm.activeNetwork ?: return false
+        val caps = cm.getNetworkCapabilities(network) ?: return false
+        return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+    }
+
+    private fun ensureChannel() {
+        val manager = getSystemService(NotificationManager::class.java) ?: return
+        manager.createNotificationChannel(
+            NotificationChannel(
+                CHANNEL_ID,
+                getString(R.string.notification_channel_agent),
+                NotificationManager.IMPORTANCE_LOW
+            )
+        )
+    }
+
+    private fun buildNotification(statusText: String): Notification {
+        val stopIntent = PendingIntent.getService(
+            this,
+            0,
+            Intent(this, javaClass).setAction(ACTION_STOP),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        val openIntent = PendingIntent.getActivity(
+            this,
+            1,
+            Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        return Notification.Builder(this, CHANNEL_ID)
+            .setSmallIcon(R.drawable.notification_cursor)
+            .setContentTitle(getString(R.string.session_active))
+            .setContentText(statusText)
+            .setContentIntent(openIntent)
+            .addAction(
+                Notification.Action.Builder(
+                    null,
+                    getString(R.string.stop_agent),
+                    stopIntent
+                ).build()
+            )
+            .setOngoing(true)
+            .build()
+    }
+
+    private fun updateStatus(text: String) {
+        MainActivity.update(text)
+        val manager = getSystemService(NotificationManager::class.java)
+        manager?.notify(NOTIFICATION_ID, buildNotification(text))
+    }
+
+    fun onUserTouch() {
+        // Keep user informed; Stop remains available via notification or app button.
+    }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
-        if (::screen.isInitialized) observe()
+        if (::screen.isInitialized && ::ax.isInitialized) {
+            screen.set(ax.getSystemService(WindowManager::class.java)!!.maximumWindowMetrics.bounds)
+        }
     }
 
-    fun observe() {
-        if (active !== this) return
-        val bounds = ax.getSystemService(WindowManager::class.java)!!.maximumWindowMetrics.bounds
-        val resized = bounds != screen
-        val next = runCatching { ax.target() }.getOrNull()
-        if (!resized && target == next) return
-        if (resized) {
-            // The gesture mapper shares this Rect. Invalidate old coordinates even
-            // when the same app and focused view survive rotation.
-            screen.set(bounds)
-            w = 0
-            h = 0
-            peer?.resize(captureSize())
-        }
-        controls?.targetChanged(next != null)
-        target = next
-        interruptInput()
-    }
-
-    fun interruptInput() {
-        generation = if (target == null) -1L else ++serial
-        gesture?.cancel()
-        peer?.interrupt()
-    }
-
-    fun frame(epoch: Long, stamp: Long, width: Int, height: Int): Boolean {
-        if (active !== this || epoch != generation || epoch < 0) return false
-        // The encoder can still have a picture from the previous orientation queued.
-        if ((width > height) != (screen.width() > screen.height())) return false
-        if (w != 0 && (w != width || h != height)) {
-            end("Video resolution changed")
-            return false
-        }
-        w = width
-        h = height
-        if (stamp - secondStart >= 1000) {
-            secondStart = stamp
-            inSecond = 0
-        }
-        peak = maxOf(peak, ++inSecond)
-        if (++count == 1) Log.i("Joyride", "First picture ${w}x$h in ${SystemClock.elapsedRealtime()-start} ms")
-        return true
-    }
-
-    fun dispatch(method: String, p: JSONObject, done: (Boolean) -> Unit) {
-        if (active !== this) return done(false)
-        if (method == "drag" && p.optString("phase") == "cancel") {
-            gesture?.cancel(p.optLong("gesture_id", -1))
-            return done(true)
-        }
-        observe()
-        val window = target ?: return done(false)
-        if (p.optLong("input_window", -1) != generation || w == 0) return done(false)
-        // Shortcuts and typing can start an action without moving the pointer.
-        if (method == "press_key" || method == "type_text") controls?.dismissGreeting()
+    private suspend fun runLoop(command: String, apiKey: String, model: String) {
+        val history = mutableListOf<String>()
         try {
-            when (method) {
-                "skydive_label" -> done(controls?.announce(p.getString("text")) == true)
-                "skydive_ink" -> done(controls?.draw(p, w, h) == true)
-                "type_text" -> done(PrnvEditor.apply(ax, window, p, p.getString("text")))
-                "press_key" -> done(when (p.getString("key").lowercase()) {
-                    "back","esc","escape","browser_back","browserback","alt+left" ->
-                        ax.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK)
-                    "spotlight" -> {
-                        val home = packageManager.resolveActivity(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME), 0)
-                        val pkg = home?.activityInfo?.packageName ?: return done(false)
-                        ax.startActivity(Intent(Intent.ACTION_ALL_APPS).setPackage(pkg).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-                        true
-                    }
-                    else -> PrnvEditor.apply(ax, window, p, null)
-                })
-                else -> gesture!!.apply(method, p, w, h, done)
+            // Move off PRNV Agent so we never screenshot the API key field or tap Stop.
+            if (ax.rootInActiveWindow?.packageName?.toString() == packageName) {
+                ax.performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME)
+                delay(START_SETTLE_MS)
             }
-        } catch (_: Exception) { done(false) }
+
+            for (step in 1..MAX_STEPS) {
+                if (!serviceScope.isActive || active !== this) return
+                screen.set(ax.getSystemService(WindowManager::class.java)!!.maximumWindowMetrics.bounds)
+
+                updateStatus("Step $step/$MAX_STEPS: capturing screen…")
+                val shot = ax.captureScreenshotBase64(maxWidth = 720, quality = 70)
+                if (shot is PrnvWindows.ScreenshotOutcome.Error) {
+                    end(shot.message, showToast = true)
+                    return
+                }
+                val okShot = shot as PrnvWindows.ScreenshotOutcome.Ok
+                val tree = ax.dumpTreeSummary(maxNodes = 120)
+
+                updateStatus("Step $step/$MAX_STEPS: asking $model…")
+                val outcome = withContext(Dispatchers.IO) {
+                    gemini.nextAction(
+                        apiKey = apiKey,
+                        model = model,
+                        command = command,
+                        screenshotBase64 = okShot.base64Jpeg,
+                        treeSummary = tree.summaryJson,
+                        previousActions = history,
+                        step = step,
+                        maxSteps = MAX_STEPS
+                    )
+                }
+
+                if (!serviceScope.isActive || active !== this) return
+
+                when (outcome) {
+                    is GeminiClient.Outcome.Error -> {
+                        val prefix = when (outcome.kind) {
+                            GeminiClient.ErrorKind.NO_KEY -> getString(R.string.error_no_key)
+                            GeminiClient.ErrorKind.WRONG_KEY -> getString(R.string.error_wrong_key)
+                            GeminiClient.ErrorKind.QUOTA -> getString(R.string.error_quota)
+                            GeminiClient.ErrorKind.NO_INTERNET -> getString(R.string.error_no_internet)
+                            else -> outcome.message
+                        }
+                        val full = if (prefix == outcome.message) prefix else "$prefix (${outcome.message})"
+                        end(full, showToast = true)
+                        return
+                    }
+                    is GeminiClient.Outcome.Ok -> {
+                        val action = outcome.action
+                        if (action.type == "done") {
+                            val msg = getString(
+                                R.string.status_done_prefix,
+                                action.reason.ifBlank { "Task completed." }
+                            )
+                            end(msg, showToast = true, bringAppForward = true)
+                            return
+                        }
+
+                        val targetLabel = resolveTargetLabel(action, tree)
+                        val safetyBlock = AgentSafety.checkAction(
+                            action = action,
+                            screenTextHint = tree.screenTextHint,
+                            currentPackage = tree.currentPackage,
+                            targetNodeLabel = targetLabel
+                        )
+                        if (safetyBlock != null) {
+                            end(
+                                getString(R.string.status_ask_prefix, safetyBlock),
+                                showToast = true,
+                                bringAppForward = true
+                            )
+                            return
+                        }
+
+                        val label = action.reason.ifBlank { action.type }
+                        updateStatus("Step $step/$MAX_STEPS: $label")
+                        controls?.announce(label)
+
+                        val execResult = executeAction(action)
+                        history.add("${action.summary()} -> $execResult")
+                        if (execResult == "sensitive_blocked") {
+                            end(getString(R.string.error_sensitive_field), showToast = true, bringAppForward = true)
+                            return
+                        }
+
+                        delay(STEP_DELAY_MS)
+                    }
+                }
+            }
+
+            end(getString(R.string.status_max_steps), showToast = true, bringAppForward = true)
+        } catch (_: CancellationException) {
+            // Normal stop requested by user or system.
+        } catch (e: RuntimeException) {
+            Log.w(TAG, "Agent loop failed", e)
+            end("Agent error: ${e.message ?: e.javaClass.simpleName}", showToast = true)
+        }
     }
 
-    fun end(reason: String? = null, timedOut: Boolean = false, accessDenied: Boolean = false) {
-        if (active !== this) return
-        current.value = null
-        ax.clearBinding()
-        generation = -1
-        main.removeCallbacksAndMessages(null)
-        gesture?.cancel()
-        unregisterReceiver(locked)
-        peer?.close()
-        val pillShown = try {
-            timedOut && reason != null && controls?.showEndPill(reason) == true
-        } catch (e: RuntimeException) {
-            Log.w("Joyride", "Could not show timeout message", e)
-            false
+    private fun resolveTargetLabel(action: GeminiClient.Action, tree: PrnvWindows.TreeSnapshot): String? {
+        return when (action.type) {
+            "tap" -> {
+                val mapper = gesture ?: return null
+                val (px, py) = mapper.toScreenPixels(action.x, action.y)
+                tree.findNodeAt(px, py)?.label()?.takeIf { it.isNotBlank() }
+            }
+            "type" -> {
+                val focused = ax.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: return null
+                listOfNotNull(focused.hintText, focused.contentDescription, focused.viewIdResourceName)
+                    .joinToString(" ")
+                    .takeIf { it.isNotBlank() }
+            }
+            else -> null
         }
+    }
+
+    private suspend fun executeAction(action: GeminiClient.Action): String {
+        val g = gesture ?: return "no_gesture"
+        return when (action.type) {
+            "tap" -> if (g.tapNormalized(action.x, action.y)) "ok" else "tap_failed"
+            "swipe" -> if (g.swipeNormalized(action.x, action.y, action.x2, action.y2)) "ok" else "swipe_failed"
+            "type" -> when (val r = PrnvEditor.typeText(ax, action.text)) {
+                PrnvEditor.TypeResult.Ok -> "ok"
+                PrnvEditor.TypeResult.SensitiveField -> "sensitive_blocked"
+                is PrnvEditor.TypeResult.Failed -> "type_failed:${r.reason}"
+            }
+            "back" -> if (ax.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK)) "ok" else "back_failed"
+            "home" -> if (ax.performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME)) "ok" else "home_failed"
+            "open_app" -> openApp(action.pkg)
+            "wait" -> "ok"
+            else -> "unknown"
+        }
+    }
+
+    private fun openApp(pkgOrName: String): String {
+        if (pkgOrName.isBlank()) return "open_app_failed:empty"
+        val pm = packageManager
+        val direct = pm.getLaunchIntentForPackage(pkgOrName)
+        val intent = direct ?: findLaunchIntentByLabel(pkgOrName)
+        if (intent == null) return "open_app_failed:not_found:$pkgOrName"
+        return try {
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            ax.startActivity(intent)
+            "ok"
+        } catch (e: RuntimeException) {
+            "open_app_failed:${e.javaClass.simpleName}"
+        }
+    }
+
+    private fun findLaunchIntentByLabel(label: String): Intent? {
+        val query = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+        val matches = packageManager.queryIntentActivities(query, 0)
+        val match = matches.firstOrNull {
+            it.loadLabel(packageManager).toString().equals(label, ignoreCase = true)
+        } ?: matches.firstOrNull {
+            it.loadLabel(packageManager).toString().contains(label, ignoreCase = true)
+        } ?: return null
+        return packageManager.getLaunchIntentForPackage(match.activityInfo.packageName)
+    }
+
+    fun end(reason: String? = null, showToast: Boolean = false, bringAppForward: Boolean = false) {
+        if (ending && active !== this) return
+        if (active !== this) return
+        ending = true
+        current.value = null
+        loopJob?.cancel()
+        loopJob = null
+        main.removeCallbacksAndMessages(null)
+        if (::ax.isInitialized) ax.clearBinding()
+        if (receiverRegistered) {
+            receiverRegistered = false
+            runCatching { unregisterReceiver(locked) }
+        }
+        val pillShown = runCatching {
+            reason != null && controls?.showEndPill(reason) == true
+        }.getOrDefault(false)
         if (!pillShown) controls?.close()
+        controls = null
+        gesture = null
         StartWidget.refresh(this)
-        if (reason == null && count > 0) StartWidget.sessionCompleted(this)
-        if (accessDenied) {
-            MainActivity.skydiveDenied()
-            // We sent the user home for startup. Don't interrupt another app
-            // if they moved on while waiting for the server.
+        if (reason == null) StartWidget.sessionCompleted(this)
+        MainActivity.update(reason.orEmpty())
+        if (showToast && !reason.isNullOrBlank()) {
+            main.post { Toast.makeText(this, reason, Toast.LENGTH_LONG).show() }
+        }
+        if (bringAppForward && ::ax.isInitialized) {
             runCatching {
-                val home = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
-                val launcher = packageManager.resolveActivity(home, 0)?.activityInfo?.packageName
-                if (launcher != null && ax.target()?.app == launcher) {
-                    ax.startActivity(Intent(ax, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-                }
-            }.onFailure { Log.w("Joyride", "Could not return to Joyride") }
-        } else MainActivity.update(reason.orEmpty())
-        val message = reason ?: "Session ended"
-        if (reason != null && !pillShown && !accessDenied) Toast.makeText(this, reason, Toast.LENGTH_SHORT).show()
-        Log.i("Joyride", "$message · $count usable frames · peak $peak in one second")
+                ax.startActivity(Intent(ax, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            }
+        }
+        Log.i(TAG, reason ?: "Session stopped")
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
     }
-    override fun onDestroy() { end(); super.onDestroy() }
+
+    override fun onDestroy() {
+        end()
+        serviceScope.cancel()
+        super.onDestroy()
+    }
 }
