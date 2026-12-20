@@ -6,6 +6,7 @@ import android.graphics.Typeface
 import android.graphics.drawable.ShapeDrawable
 import android.graphics.drawable.shapes.RectShape
 import android.graphics.drawable.shapes.Shape
+import com.prnv.agent.art.glass.GlassConfig
 import kotlin.math.roundToInt
 
 /** Shared by the live messages and the captions painted onto the annotation layer. */
@@ -29,11 +30,11 @@ internal class PrnvBubble(density: Float, text: Paint) : ShapeDrawable(RectShape
     private val outline = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
         strokeWidth = 1f
-        color = 0x26ffffff
+        color = 0x4DFFFFFF
     }
 
     init {
-        paint.color = 0xf5111111.toInt()
+        paint.color = GlassConfig.OVERLAY_BUBBLE_FILL
         paint.setShadowLayer(8 * density, 0f, 4 * density, 0x40000000)
         setPadding(side, top, side, bottom)
     }

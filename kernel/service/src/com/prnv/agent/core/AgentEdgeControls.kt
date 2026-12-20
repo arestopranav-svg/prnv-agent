@@ -23,6 +23,8 @@ import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
 import com.prnv.agent.R
+import com.prnv.agent.art.glass.GlassConfig
+import com.prnv.agent.art.glass.GlassDrawables
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlin.coroutines.resume
 import kotlin.math.abs
@@ -79,17 +81,13 @@ internal class AgentEdgeControls(
     private val statusDot = View(ax).apply {
         background = GradientDrawable().apply {
             shape = GradientDrawable.OVAL
-            setColor(0xff459dff.toInt())
-            setStroke(dp(1), 0xff101014.toInt())
+            setColor(GlassConfig.ACCENT_BLUE)
+            setStroke(dp(1), 0xFF0C0E16.toInt())
         }
     }
 
     private val collapsedBubble = FrameLayout(ax).apply {
-        background = GradientDrawable().apply {
-            shape = GradientDrawable.OVAL
-            setColor(0xe6141418.toInt())
-            setStroke(dp(1), 0x66ffffff)
-        }
+        background = GlassDrawables.overlayOval(ax, GlassConfig.OVERLAY_FILL, 0x66FFFFFF)
         alpha = IDLE_ALPHA
         addView(bubbleIcon, FrameLayout.LayoutParams(bubbleSizePx, bubbleSizePx))
         addView(
@@ -102,17 +100,19 @@ internal class AgentEdgeControls(
 
     private val panelStatus = TextView(ax).apply {
         textSize = 12f
-        setTextColor(Color.WHITE)
+        setTextColor(GlassConfig.TEXT_PRIMARY)
         maxLines = 3
         ellipsize = TextUtils.TruncateAt.END
         text = statusText
     }
 
-    private val voiceBars = VoiceBarsView(ax)
+    private val voiceBars = VoiceBarsView(ax).apply {
+        setBarColor(GlassConfig.VOICE_BAR_COLOR)
+    }
 
     private val panelTranscript = TextView(ax).apply {
         textSize = 12f
-        setTextColor(0xffc9e1ff.toInt())
+        setTextColor(GlassConfig.ACCENT_BLUE)
         maxLines = 3
         ellipsize = TextUtils.TruncateAt.START
         visibility = View.GONE
@@ -120,20 +120,32 @@ internal class AgentEdgeControls(
 
     private val panelQueue = TextView(ax).apply {
         textSize = 11f
-        setTextColor(0xffffd180.toInt())
+        setTextColor(GlassConfig.STATUS_WARNING)
         maxLines = 2
         visibility = View.GONE
     }
 
-    private val micButton = actionButton(ax.getString(R.string.mic_button), 0xff1f5ea8.toInt()) {
+    private val micButton = actionButton(
+        ax.getString(R.string.mic_button),
+        GlassConfig.PILL_MIC_TINT,
+        GlassConfig.PILL_MIC_ALPHA
+    ) {
         onMicRequested()
     }
 
-    private val stopButton = actionButton(ax.getString(R.string.stop_agent), 0xffb3261e.toInt()) {
+    private val stopButton = actionButton(
+        ax.getString(R.string.stop_agent),
+        GlassConfig.PILL_STOP_TINT,
+        GlassConfig.PILL_STOP_ALPHA
+    ) {
         onStopRequested()
     }
 
-    private val collapseButton = actionButton("Hide", 0xff2e2e36.toInt()) {
+    private val collapseButton = actionButton(
+        "Hide",
+        Color.WHITE,
+        GlassConfig.PILL_CONFIRM_NO_ALPHA
+    ) {
         expanded = false
         renderMode()
     }
@@ -141,11 +153,12 @@ internal class AgentEdgeControls(
     private val expandedPanel = LinearLayout(ax).apply {
         orientation = LinearLayout.VERTICAL
         setPadding(dp(12), dp(10), dp(12), dp(10))
-        background = GradientDrawable().apply {
-            cornerRadius = dp(16).toFloat()
-            setColor(0xf2141418.toInt())
-            setStroke(dp(1), 0x44ffffff)
-        }
+        background = GlassDrawables.overlayPanel(
+            ax,
+            GlassConfig.RADIUS_OVERLAY_PANEL_DP,
+            GlassConfig.OVERLAY_FILL,
+            GlassConfig.OVERLAY_BORDER_COLOR
+        )
         addView(
             LinearLayout(ax).apply {
                 orientation = LinearLayout.HORIZONTAL
@@ -155,7 +168,7 @@ internal class AgentEdgeControls(
                         text = ax.getString(R.string.app_name)
                         textSize = 12f
                         typeface = Typeface.create(Typeface.DEFAULT, 700, false)
-                        setTextColor(0xff9cc7ff.toInt())
+                        setTextColor(GlassConfig.ACCENT_BLUE)
                     },
                     LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f)
                 )
@@ -189,28 +202,29 @@ internal class AgentEdgeControls(
     private val confirmTitle = TextView(ax).apply {
         textSize = 15f
         typeface = Typeface.create(Typeface.DEFAULT, 700, false)
-        setTextColor(Color.WHITE)
+        setTextColor(GlassConfig.TEXT_PRIMARY)
     }
 
     private val confirmBody = TextView(ax).apply {
         textSize = 13f
-        setTextColor(0xffe6e6e6.toInt())
+        setTextColor(GlassConfig.TEXT_PRIMARY)
         setLineSpacing(dp(2).toFloat(), 1f)
     }
 
     private val confirmCountdown = TextView(ax).apply {
         textSize = 12f
-        setTextColor(0xffa1a1a6.toInt())
+        setTextColor(GlassConfig.TEXT_SECONDARY)
     }
 
     private val confirmCard = LinearLayout(ax).apply {
         orientation = LinearLayout.VERTICAL
         setPadding(dp(14), dp(12), dp(14), dp(12))
-        background = GradientDrawable().apply {
-            cornerRadius = dp(18).toFloat()
-            setColor(0xf816161c.toInt())
-            setStroke(dp(1), 0x66ffb74d)
-        }
+        background = GlassDrawables.overlayPanel(
+            ax,
+            GlassConfig.RADIUS_OVERLAY_CONFIRM_DP,
+            GlassConfig.OVERLAY_CONFIRM_FILL,
+            GlassConfig.OVERLAY_CONFIRM_BORDER_COLOR
+        )
         addView(confirmTitle, LinearLayout.LayoutParams(dp(264), WRAP_CONTENT))
         addView(
             confirmBody,
@@ -224,15 +238,23 @@ internal class AgentEdgeControls(
             LinearLayout(ax).apply {
                 orientation = LinearLayout.HORIZONTAL
                 addView(
-                    actionButton("Yes", 0xff2e7d32.toInt()) { answerConfirm(true) },
+                    actionButton("Yes", GlassConfig.PILL_CONFIRM_YES_TINT, GlassConfig.PILL_CONFIRM_YES_ALPHA) {
+                        answerConfirm(true)
+                    },
                     LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginEnd = dp(6) }
                 )
                 addView(
-                    actionButton("No", 0xff42424a.toInt()) { answerConfirm(false) },
+                    actionButton("No", Color.WHITE, GlassConfig.PILL_CONFIRM_NO_ALPHA) {
+                        answerConfirm(false)
+                    },
                     LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginEnd = dp(6) }
                 )
                 addView(
-                    actionButton(ax.getString(R.string.stop_agent), 0xffb3261e.toInt()) {
+                    actionButton(
+                        ax.getString(R.string.stop_agent),
+                        GlassConfig.PILL_STOP_TINT,
+                        GlassConfig.PILL_STOP_ALPHA
+                    ) {
                         answerConfirm(false)
                         onStopRequested()
                     },
@@ -253,20 +275,26 @@ internal class AgentEdgeControls(
         wm.addView(root, params)
     }
 
-    private fun actionButton(label: String, color: Int, onClick: () -> Unit): Button =
-        Button(ax).apply {
+    private fun actionButton(label: String, tintColor: Int, tintAlpha: Float, onClick: () -> Unit): Button =
+        object : Button(ax) {
+            override fun setPressed(pressed: Boolean) {
+                super.setPressed(pressed)
+                val s = if (pressed) GlassConfig.PRESS_SCALE else 1f
+                scaleX = s
+                scaleY = s
+            }
+        }.apply {
             text = label
             isAllCaps = false
             textSize = 13f
             typeface = Typeface.create(Typeface.DEFAULT, 600, false)
-            setTextColor(Color.WHITE)
+            setTextColor(GlassConfig.TEXT_PRIMARY)
             minimumHeight = dp(38)
             minHeight = dp(38)
             setPadding(dp(8), dp(6), dp(8), dp(6))
-            background = GradientDrawable().apply {
-                cornerRadius = dp(10).toFloat()
-                setColor(color)
-            }
+            stateListAnimator = null
+            foreground = null
+            background = GlassDrawables.overlayPillButton(ax, tintColor, tintAlpha)
             setOnClickListener { onClick() }
         }
 
@@ -325,7 +353,7 @@ internal class AgentEdgeControls(
         }
     }
 
-    fun setStatus(text: String, dotColor: Int = 0xff459dff.toInt()) {
+    fun setStatus(text: String, dotColor: Int = GlassConfig.ACCENT_BLUE) {
         if (closed) return
         statusText = text
         panelStatus.text = text

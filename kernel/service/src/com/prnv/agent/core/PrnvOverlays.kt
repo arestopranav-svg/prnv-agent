@@ -19,6 +19,7 @@ import android.view.WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY
 import android.widget.FrameLayout
 import android.widget.TextView
 import com.prnv.agent.R
+import com.prnv.agent.art.glass.GlassConfig
 import org.json.JSONObject
 import kotlin.math.roundToInt
 
@@ -108,9 +109,9 @@ internal class PrnvOverlays(private val ax: PrnvWindows, announcementMs: Long) :
         val notice = TextView(ax).apply {
             accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
             background = GradientDrawable().apply {
-                setColor(0xff101014.toInt())
+                setColor(GlassConfig.OVERLAY_FILL)
                 cornerRadius = dp(32).toFloat()
-                setStroke(maxOf(1, dp(1) - 1), 0x55ffffff)
+                setStroke(maxOf(1, dp(1)), GlassConfig.OVERLAY_BORDER_COLOR)
             }
             text = message.take(120)
             textSize = 14f

@@ -34,6 +34,9 @@ import com.prnv.agent.art.HomeView
 import com.prnv.agent.art.SetupView
 import com.prnv.agent.art.WelcomeView
 import com.prnv.agent.art.dp
+import com.prnv.agent.art.glass.GlassConfig
+import com.prnv.agent.art.glass.GlassDialogHelper
+import com.prnv.agent.art.glass.LiquidBackgroundView
 import com.prnv.agent.core.AgentSpeaker
 import com.prnv.agent.core.OnDeviceWakeWordEngine
 import com.prnv.agent.core.PrnvForeground
@@ -64,6 +67,7 @@ class MainActivity : ComponentActivity() {
     private val reconnectTimeout = Runnable { refresh() }
     private val back = OnBackInvokedCallback { goBack() }
 
+    private lateinit var liquidBackground: LiquidBackgroundView
     private lateinit var container: ScrollView
     private lateinit var pages: FrameLayout
     private val current get() = pages.getChildAt(pages.childCount - 1)
@@ -85,6 +89,11 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
+        val root = FrameLayout(this)
+        liquidBackground = LiquidBackgroundView(this).apply {
+            visibility = View.GONE
+            setActive(false)
+        }
         container = ScrollView(this).apply {
             isFillViewport = true
             isVerticalScrollBarEnabled = false
@@ -102,7 +111,9 @@ class MainActivity : ComponentActivity() {
         }
         pages = FrameLayout(this)
         container.addView(pages, MATCH_PARENT, MATCH_PARENT)
-        setContentView(container)
+        root.addView(liquidBackground, MATCH_PARENT, MATCH_PARENT)
+        root.addView(container, MATCH_PARENT, MATCH_PARENT)
+        setContentView(root)
 
         unwrapped = state?.getBoolean("unwrapped") == true
         accessStep = state?.getString("accessStep")?.let(AccessStep::valueOf) ?: AccessStep.INTRO
@@ -196,13 +207,27 @@ class MainActivity : ComponentActivity() {
                 setInitialValues(config.lastCommand, config.apiKey, config.model)
             }
         }
+        if (next == Page.WELCOME) {
+            liquidBackground.setActive(false)
+            liquidBackground.visibility = View.GONE
+        } else if (intro == null) {
+            liquidBackground.visibility = View.VISIBLE
+            liquidBackground.setActive(true)
+        }
         pages.addView(screen, MATCH_PARENT, MATCH_PARENT)
         if (intro != null) {
             intro.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
-            screen.setBackgroundColor(Color.BLACK)
+            screen.setBackgroundColor(GlassConfig.BASE_BG)
             screen.translationX = intro.width.toFloat()
             screen.animate().translationX(0f).setDuration(300).setInterpolator(DecelerateInterpolator())
-                .withEndAction { pages.removeView(intro) }.start()
+                .withEndAction {
+                    pages.removeView(intro)
+                    screen.background = null
+                    if (page != Page.WELCOME) {
+                        liquidBackground.visibility = View.VISIBLE
+                        liquidBackground.setActive(true)
+                    }
+                }.start()
         }
         container.scrollTo(0, 0)
         onBackInvokedDispatcher.unregisterOnBackInvokedCallback(back)
@@ -466,7 +491,7 @@ class MainActivity : ComponentActivity() {
         }
         pendingMicAction = action
         dialog?.dismiss()
-        dialog = AlertDialog.Builder(this)
+        dialog = AlertDialog.Builder(this, R.style.GlassOptionsDialog)
             .setTitle(R.string.mic_permission_title)
             .setMessage(R.string.mic_permission_rationale)
             .setPositiveButton(android.R.string.ok) { _, _ ->
@@ -478,6 +503,7 @@ class MainActivity : ComponentActivity() {
                 refresh()
             }
             .show()
+            .also { GlassDialogHelper.applyGlass(it, this) }
     }
 
     private fun showTtsVoicePicker() {
@@ -489,7 +515,7 @@ class MainActivity : ComponentActivity() {
                 }
                 val labels = arrayOf("Auto (English female preferred)") + voices.map { "${it.name} (${it.locale.displayCountry})" }.toTypedArray()
                 dialog?.dismiss()
-                dialog = AlertDialog.Builder(this)
+                dialog = AlertDialog.Builder(this, R.style.GlassOptionsDialog)
                     .setTitle(R.string.setting_tts_voice)
                     .setItems(labels) { _, which ->
                         config.ttsVoiceName = if (which == 0) "" else voices[which - 1].name
@@ -497,6 +523,7 @@ class MainActivity : ComponentActivity() {
                         refresh()
                     }
                     .show()
+                    .also { GlassDialogHelper.applyGlass(it, this) }
             }
         }
     }
@@ -569,11 +596,12 @@ class MainActivity : ComponentActivity() {
         offerWidget = false
         refresh()
         if (!StartWidget.requestPin(this, setup)) {
-            dialog = AlertDialog.Builder(this)
+            dialog = AlertDialog.Builder(this, R.style.GlassOptionsDialog)
                 .setTitle(R.string.add_widget)
                 .setMessage(R.string.manual_widget)
                 .setPositiveButton(android.R.string.ok, null)
                 .show()
+                .also { GlassDialogHelper.applyGlass(it, this) }
         }
     }
 
@@ -601,7 +629,7 @@ class MainActivity : ComponentActivity() {
 
     private fun options(anchor: View) {
         if (live || pendingStart || popup != null) return
-        val options = PopupMenu(this, anchor, Gravity.END, 0, R.style.InstantPopupMenu)
+        val options = PopupMenu(this, anchor, Gravity.END, 0, R.style.GlassPopupMenu)
         options.menu.add(R.string.enable_access_menu).setOnMenuItemClickListener {
             accessStep = AccessStep.INTRO
             show(Page.ACCESS)

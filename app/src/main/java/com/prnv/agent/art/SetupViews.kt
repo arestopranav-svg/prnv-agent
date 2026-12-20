@@ -37,6 +37,9 @@ import androidx.core.net.toUri
 import com.prnv.agent.AccessGuide
 import com.prnv.agent.AgentConfig
 import com.prnv.agent.R
+import com.prnv.agent.art.glass.GlassConfig
+import com.prnv.agent.art.glass.GlassDrawables
+import com.prnv.agent.art.glass.GlassPillButton
 import com.prnv.agent.core.VoiceBarsView
 import com.prnv.agent.core.VoiceStateMachine
 import kotlin.math.roundToInt
@@ -292,6 +295,37 @@ private fun Context.illustration(scene: SkyView.Scene) = FrameLayout(this).apply
     } else fallback()
 }
 
+private fun Context.glassFieldBox(hintText: String, inputTypeFlags: Int, lines: Int = 1): EditText =
+    EditText(this).apply {
+        hint = hintText
+        setHintTextColor(GlassConfig.TEXT_HINT)
+        setTextColor(GlassConfig.TEXT_PRIMARY)
+        highlightColor = 0x55F4A8D0
+        textSize = 15f
+        inputType = inputTypeFlags
+        maxLines = lines
+        minLines = if (lines > 1) 2 else 1
+        gravity = if (lines > 1) Gravity.TOP or Gravity.START else Gravity.CENTER_VERTICAL or Gravity.START
+        setPadding(dp(14), dp(12), dp(14), dp(12))
+        minimumHeight = dp(48)
+        background = GlassDrawables.fieldBackground(this@glassFieldBox)
+        textCursorDrawable = GradientDrawable().apply {
+            setSize(dp(2).coerceAtLeast(2), dp(18))
+            setColor(GlassConfig.ACCENT_PINK)
+        }
+    }
+
+private fun Switch.applyGlassSwitch(context: Context) {
+    setTextColor(GlassConfig.TEXT_PRIMARY)
+    trackDrawable = GlassDrawables.switchTrack(context)
+    thumbDrawable = GlassDrawables.switchThumb(context)
+    trackTintList = null
+    thumbTintList = null
+    splitTrack = false
+    switchPadding = context.dp(10)
+    minimumHeight = context.dp(48)
+}
+
 /** Accessibility enable and restricted-settings help screen. */
 internal class SetupView(
     context: Context,
@@ -299,10 +333,22 @@ internal class SetupView(
     private val primary: () -> Unit,
     skip: () -> Unit
 ) : LinearLayout(context) {
-    private val heading = context.title("")
-    private val detail = context.label("").apply { accessibilityLiveRegion = ACCESSIBILITY_LIVE_REGION_POLITE }
-    private val action = context.pill("", tap = primary)
-    private val later = context.pill(context.getString(R.string.skip_for_now), false, tap = skip)
+    private val heading = context.title("").apply { setTextColor(GlassConfig.TEXT_PRIMARY) }
+    private val detail = context.label("", color = GlassConfig.TEXT_SECONDARY).apply { accessibilityLiveRegion = ACCESSIBILITY_LIVE_REGION_POLITE }
+    private val action = GlassPillButton(
+        context = context,
+        label = "",
+        tintColor = GlassConfig.PILL_START_TINT,
+        tintAlpha = GlassConfig.PILL_START_ALPHA,
+        onTap = primary
+    )
+    private val later = GlassPillButton(
+        context = context,
+        label = context.getString(R.string.skip_for_now),
+        tintColor = Color.WHITE,
+        tintAlpha = GlassConfig.PILL_SECONDARY_ALPHA,
+        onTap = skip
+    )
     private val center: FrameLayout
 
     init {
@@ -343,14 +389,13 @@ internal class SetupView(
         guide: () -> Unit,
         profile: AccessGuide = AccessGuide.ANDROID
     ) {
-        detail.setTextColor(ink)
+        detail.setTextColor(GlassConfig.TEXT_PRIMARY)
         detail.textSize = 17f
         val galaxy = profile != AccessGuide.ANDROID
         val artwork = center.getChildAt(0)
         val controls = context.getString(R.string.controls_name)
         if (retrying || galaxy) {
-            later.background = null
-            later.setTextColor(muted)
+            later.setGlassTint(Color.WHITE, 0.05f, GlassConfig.TEXT_SECONDARY)
             later.textSize = 15f
         }
         if (retrying) {
@@ -459,7 +504,7 @@ internal class HomeView(
 
     private val menu = ImageButton(context).apply {
         setImageResource(R.drawable.more)
-        setBackgroundResource(R.drawable.more_background)
+        setBackgroundResource(R.drawable.glass_more_background)
         contentDescription = context.getString(R.string.more_options)
         filterTouchesWhenObscured = true
         setOnClickListener { options(it) }
@@ -467,38 +512,46 @@ internal class HomeView(
 
     private val accessBanner = TextView(context).apply {
         textSize = 14f
-        setTextColor(0xffffb4ab.toInt())
+        setTextColor(GlassConfig.STATUS_ERROR)
         gravity = Gravity.CENTER_VERTICAL
         minimumHeight = context.dp(48)
         setPadding(context.dp(14), context.dp(10), context.dp(14), context.dp(10))
-        background = GradientDrawable().apply {
-            cornerRadius = context.dp(12).toFloat()
-            setColor(0xff2c1517.toInt())
-            setStroke(context.dp(1), 0xff5e282d.toInt())
-        }
+        background = GlassDrawables.card(
+            context = context,
+            cornerRadiusDp = GlassConfig.RADIUS_BANNER_DP,
+            tintColor = GlassConfig.ERROR_TINT,
+            tintAlpha = 0.42f,
+            accentBorderColor = GlassConfig.STATUS_ERROR,
+            drawShadow = false
+        )
         setOnClickListener { onOpenAccessibility() }
         visibility = GONE
     }
 
-    private val commandField = context.fieldBox(
+    private val commandField = context.glassFieldBox(
         context.getString(R.string.command_hint),
         InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES,
         lines = 4
     )
 
-    private val apiKeyField = context.fieldBox(
+    private val apiKeyField = context.glassFieldBox(
         context.getString(R.string.api_key_hint),
         InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD,
         lines = 1
     )
 
-    private val modelField = context.fieldBox(
+    private val modelField = context.glassFieldBox(
         context.getString(R.string.model_hint),
         InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD,
         lines = 1
     )
 
-    private val startButton = context.pill(context.getString(R.string.start_agent), primary = true) {
+    private val startButton = GlassPillButton(
+        context = context,
+        label = context.getString(R.string.start_agent),
+        tintColor = GlassConfig.PILL_START_TINT,
+        tintAlpha = GlassConfig.PILL_START_ALPHA
+    ) {
         onStart(
             commandField.text.toString(),
             apiKeyField.text.toString(),
@@ -508,50 +561,55 @@ internal class HomeView(
         contentDescription = context.getString(R.string.start_session_desc)
     }
 
-    private val micButton = context.pill(
-        context.getString(R.string.mic_button),
-        primary = false,
-        bgColor = 0xff1f5ea8.toInt()
+    private val micButton = GlassPillButton(
+        context = context,
+        label = context.getString(R.string.mic_button),
+        tintColor = GlassConfig.PILL_MIC_TINT,
+        tintAlpha = GlassConfig.PILL_MIC_ALPHA
     ) { onMicTap() }.apply {
         contentDescription = context.getString(R.string.mic_button)
     }
 
-    private val stopButton = context.pill(
-        context.getString(R.string.stop_agent),
-        primary = false,
-        bgColor = stopRed
+    private val stopButton = GlassPillButton(
+        context = context,
+        label = context.getString(R.string.stop_agent),
+        tintColor = GlassConfig.PILL_STOP_TINT,
+        tintAlpha = GlassConfig.PILL_STOP_ALPHA
     ) { onStop() }.apply {
         contentDescription = context.getString(R.string.stop_session)
     }
 
-    private val voiceBars = VoiceBarsView(context)
+    private val voiceBars = VoiceBarsView(context).apply {
+        setBarColor(GlassConfig.VOICE_BAR_COLOR)
+    }
 
     private val voiceStateText = TextView(context).apply {
         textSize = 13f
-        setTextColor(0xff9cc7ff.toInt())
+        setTextColor(GlassConfig.ACCENT_BLUE)
         typeface = Typeface.create(Typeface.DEFAULT, 600, false)
     }
 
     private val transcriptView = TextView(context).apply {
         textSize = 14f
-        setTextColor(Color.WHITE)
+        setTextColor(GlassConfig.TEXT_PRIMARY)
         setLineSpacing(context.dp(2).toFloat(), 1f)
     }
 
     private val queueView = TextView(context).apply {
         textSize = 12f
-        setTextColor(0xffffd180.toInt())
+        setTextColor(GlassConfig.STATUS_WARNING)
         visibility = GONE
     }
 
     private val voiceCard = LinearLayout(context).apply {
         orientation = VERTICAL
-        setPadding(context.dp(14), context.dp(10), context.dp(14), context.dp(10))
-        background = GradientDrawable().apply {
-            cornerRadius = context.dp(14).toFloat()
-            setColor(0xff131a26.toInt())
-            setStroke(context.dp(1), 0xff284673.toInt())
-        }
+        setPadding(context.dp(15), context.dp(11), context.dp(15), context.dp(11))
+        background = GlassDrawables.card(
+            context = context,
+            cornerRadiusDp = GlassConfig.RADIUS_CARD_DP,
+            tintColor = GlassConfig.VOICE_TINT,
+            tintAlpha = 0.24f
+        )
         addView(
             LinearLayout(context).apply {
                 orientation = HORIZONTAL
@@ -575,11 +633,11 @@ internal class HomeView(
 
     private val questionText = TextView(context).apply {
         textSize = 14f
-        setTextColor(Color.WHITE)
+        setTextColor(GlassConfig.TEXT_PRIMARY)
         setLineSpacing(context.dp(2).toFloat(), 1f)
     }
 
-    private val answerField = context.fieldBox(
+    private val answerField = context.glassFieldBox(
         context.getString(R.string.answer_hint),
         InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES,
         lines = 1
@@ -587,12 +645,14 @@ internal class HomeView(
 
     private val questionCard = LinearLayout(context).apply {
         orientation = VERTICAL
-        setPadding(context.dp(14), context.dp(12), context.dp(14), context.dp(12))
-        background = GradientDrawable().apply {
-            cornerRadius = context.dp(14).toFloat()
-            setColor(0xff231d13.toInt())
-            setStroke(context.dp(1), 0xffffb74d.toInt())
-        }
+        setPadding(context.dp(15), context.dp(13), context.dp(15), context.dp(13))
+        background = GlassDrawables.card(
+            context = context,
+            cornerRadiusDp = GlassConfig.RADIUS_CARD_DP,
+            tintColor = GlassConfig.WARNING_TINT,
+            tintAlpha = 0.26f,
+            accentBorderColor = GlassConfig.STATUS_WARNING
+        )
         addView(questionText, MATCH_PARENT, WRAP_CONTENT)
         addView(
             answerField,
@@ -602,7 +662,12 @@ internal class HomeView(
             LinearLayout(context).apply {
                 orientation = HORIZONTAL
                 addView(
-                    context.pill(context.getString(R.string.send_answer), primary = false, bgColor = accentBlue) {
+                    GlassPillButton(
+                        context = context,
+                        label = context.getString(R.string.send_answer),
+                        tintColor = GlassConfig.PILL_START_TINT,
+                        tintAlpha = GlassConfig.PILL_START_ALPHA
+                    ) {
                         val txt = answerField.text.toString().trim()
                         if (txt.isNotEmpty()) {
                             answerField.setText("")
@@ -612,7 +677,12 @@ internal class HomeView(
                     LayoutParams(0, WRAP_CONTENT, 1f).apply { marginEnd = context.dp(8) }
                 )
                 addView(
-                    context.pill(context.getString(R.string.mic_button), primary = false, bgColor = 0xff1f5ea8.toInt()) {
+                    GlassPillButton(
+                        context = context,
+                        label = context.getString(R.string.mic_button),
+                        tintColor = GlassConfig.PILL_MIC_TINT,
+                        tintAlpha = GlassConfig.PILL_MIC_ALPHA
+                    ) {
                         onMicTap()
                     },
                     LayoutParams(0, WRAP_CONTENT, 1f)
@@ -625,31 +695,27 @@ internal class HomeView(
 
     private val wakeSwitch = Switch(context).apply {
         text = context.getString(R.string.setting_wake_word)
-        setTextColor(ink)
-        minimumHeight = context.dp(48)
+        applyGlassSwitch(context)
         setOnCheckedChangeListener { _, checked -> if (!suppressToggles) onWakeToggle(checked) }
     }
     private val screenOffSwitch = Switch(context).apply {
         text = context.getString(R.string.setting_screen_off)
-        setTextColor(ink)
-        minimumHeight = context.dp(48)
+        applyGlassSwitch(context)
         setOnCheckedChangeListener { _, checked -> if (!suppressToggles) onScreenOffToggle(checked) }
     }
     private val bootSwitch = Switch(context).apply {
         text = context.getString(R.string.setting_start_on_boot)
-        setTextColor(ink)
-        minimumHeight = context.dp(48)
+        applyGlassSwitch(context)
         setOnCheckedChangeListener { _, checked -> if (!suppressToggles) onBootToggle(checked) }
     }
     private val voiceQuestionsSwitch = Switch(context).apply {
         text = context.getString(R.string.setting_voice_questions)
-        setTextColor(ink)
-        minimumHeight = context.dp(48)
+        applyGlassSwitch(context)
         setOnCheckedChangeListener { _, checked -> if (!suppressToggles) onVoiceQuestionsToggle(checked) }
     }
     private val wakeStatusLabel = TextView(context).apply {
         textSize = 12f
-        setTextColor(muted)
+        setTextColor(GlassConfig.TEXT_SECONDARY)
         setLineSpacing(context.dp(2).toFloat(), 1f)
     }
     private val langEnBtn = chipButton("English IN") { onLanguageSelected(AgentConfig.DEFAULT_LANG) }
@@ -660,42 +726,45 @@ internal class HomeView(
     private val sensHighBtn = chipButton("High") { onSensitivitySelected(AgentConfig.SENSITIVITY_HIGH) }
     private val ttsVoiceLabel = TextView(context).apply {
         textSize = 12f
-        setTextColor(muted)
+        setTextColor(GlassConfig.TEXT_SECONDARY)
     }
 
-    private fun chipButton(label: String, onTap: () -> Unit): Button = Button(context).apply {
-        text = label
-        isAllCaps = false
-        textSize = 12f
-        minimumHeight = context.dp(48)
-        setTextColor(Color.WHITE)
-        setPadding(context.dp(8), context.dp(4), context.dp(8), context.dp(4))
-        background = GradientDrawable().apply {
-            cornerRadius = context.dp(12).toFloat()
-            setColor(0xff25252e.toInt())
+    private fun chipButton(label: String, onTap: () -> Unit): GlassPillButton =
+        GlassPillButton(
+            context = context,
+            label = label,
+            tintColor = Color.WHITE,
+            tintAlpha = GlassConfig.PILL_CHIP_UNSELECTED_ALPHA,
+            cornerRadiusDp = GlassConfig.RADIUS_PILL_DP,
+            onTap = onTap
+        ).apply {
+            textSize = 12f
+            minimumHeight = context.dp(48)
+            setPadding(context.dp(8), context.dp(4), context.dp(8), context.dp(4))
         }
-        setOnClickListener { onTap() }
-    }
 
-    private fun highlightChip(btn: Button, selected: Boolean) {
-        (btn.background as? GradientDrawable)?.setColor(if (selected) accentBlue else 0xff25252e.toInt())
-        btn.setTextColor(if (selected) Color.BLACK else Color.WHITE)
+    private fun highlightChip(btn: GlassPillButton, selected: Boolean) {
+        if (selected) {
+            btn.setGlassTint(GlassConfig.PILL_CHIP_SELECTED_TINT, GlassConfig.PILL_CHIP_SELECTED_ALPHA, GlassConfig.TEXT_PRIMARY)
+        } else {
+            btn.setGlassTint(Color.WHITE, GlassConfig.PILL_CHIP_UNSELECTED_ALPHA, GlassConfig.TEXT_PRIMARY)
+        }
     }
 
     private val statusLine = TextView(context).apply {
         textSize = 14f
-        setTextColor(ink)
+        setTextColor(GlassConfig.TEXT_PRIMARY)
         maxLines = Int.MAX_VALUE
         ellipsize = null
         setTextIsSelectable(true)
         setLineSpacing(context.dp(2).toFloat(), 1f)
         accessibilityLiveRegion = ACCESSIBILITY_LIVE_REGION_POLITE
-        setPadding(context.dp(14), context.dp(12), context.dp(14), context.dp(12))
-        background = GradientDrawable().apply {
-            cornerRadius = context.dp(14).toFloat()
-            setColor(surface)
-            setStroke(context.dp(1), strokeColor)
-        }
+        setPadding(context.dp(15), context.dp(13), context.dp(15), context.dp(13))
+        background = GlassDrawables.card(
+            context = context,
+            cornerRadiusDp = GlassConfig.RADIUS_FIELD_DP,
+            drawShadow = false
+        )
     }
 
     private val reportLabel = sectionLabel(R.string.report_label).apply {
@@ -704,25 +773,27 @@ internal class HomeView(
 
     private val reportView = TextView(context).apply {
         textSize = 14f
-        setTextColor(ink)
+        setTextColor(GlassConfig.TEXT_PRIMARY)
         maxLines = Int.MAX_VALUE
         ellipsize = null
         setTextIsSelectable(true)
         setLineSpacing(context.dp(3).toFloat(), 1f)
         accessibilityLiveRegion = ACCESSIBILITY_LIVE_REGION_POLITE
-        setPadding(context.dp(14), context.dp(12), context.dp(14), context.dp(12))
-        background = GradientDrawable().apply {
-            cornerRadius = context.dp(14).toFloat()
-            setColor(surface)
-            setStroke(context.dp(1), accentBlue)
-        }
+        setPadding(context.dp(15), context.dp(13), context.dp(15), context.dp(13))
+        background = GlassDrawables.card(
+            context = context,
+            cornerRadiusDp = GlassConfig.RADIUS_CARD_DP,
+            tintColor = GlassConfig.BLOB_BLUE,
+            tintAlpha = 0.14f,
+            accentBorderColor = GlassConfig.ACCENT_BLUE
+        )
         visibility = GONE
     }
 
     private val widgetOffer = TextView(context).apply {
         setText(R.string.add_widget)
         textSize = 14f
-        setTextColor(accentBlue)
+        setTextColor(GlassConfig.ACCENT_BLUE)
         gravity = Gravity.CENTER
         minimumHeight = context.dp(48)
         visibility = GONE
@@ -746,7 +817,7 @@ internal class HomeView(
                         TextView(context).apply {
                             text = context.getString(R.string.app_name)
                             textSize = 20f
-                            setTextColor(Color.WHITE)
+                            setTextColor(GlassConfig.TEXT_PRIMARY)
                             typeface = Typeface.create(Typeface.DEFAULT, 700, false)
                             isAccessibilityHeading = true
                         },
@@ -757,7 +828,7 @@ internal class HomeView(
                         TextView(context).apply {
                             text = context.getString(R.string.voice_greeting)
                             textSize = 13f
-                            setTextColor(muted)
+                            setTextColor(GlassConfig.TEXT_SECONDARY)
                         },
                         WRAP_CONTENT,
                         WRAP_CONTENT
@@ -818,7 +889,7 @@ internal class HomeView(
             TextView(context).apply {
                 text = context.getString(R.string.sharing_notice)
                 textSize = 12f
-                setTextColor(muted)
+                setTextColor(GlassConfig.TEXT_SECONDARY)
                 setLineSpacing(context.dp(2).toFloat(), 1f)
             },
             LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(10) }
@@ -871,12 +942,11 @@ internal class HomeView(
 
         val settingsCard = LinearLayout(context).apply {
             orientation = VERTICAL
-            setPadding(context.dp(14), context.dp(12), context.dp(14), context.dp(12))
-            background = GradientDrawable().apply {
-                cornerRadius = context.dp(14).toFloat()
-                setColor(surface)
-                setStroke(context.dp(1), strokeColor)
-            }
+            setPadding(context.dp(15), context.dp(13), context.dp(15), context.dp(13))
+            background = GlassDrawables.card(
+                context = context,
+                cornerRadiusDp = GlassConfig.RADIUS_CARD_DP
+            )
             addView(sectionLabel(R.string.voice_settings_title), MATCH_PARENT, WRAP_CONTENT)
             addView(wakeSwitch, MATCH_PARENT, WRAP_CONTENT)
             addView(screenOffSwitch, MATCH_PARENT, WRAP_CONTENT)
@@ -934,7 +1004,7 @@ internal class HomeView(
                 TextView(context).apply {
                     text = context.getString(R.string.battery_tip)
                     textSize = 11f
-                    setTextColor(muted)
+                    setTextColor(GlassConfig.TEXT_SECONDARY)
                     setLineSpacing(context.dp(2).toFloat(), 1f)
                 },
                 LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(10) }
@@ -956,7 +1026,7 @@ internal class HomeView(
         )
 
         addView(
-            context.label(context.getString(R.string.home_credit), size = 13).apply {
+            context.label(context.getString(R.string.home_credit), size = 13, color = GlassConfig.TEXT_SECONDARY).apply {
                 setPadding(0, context.dp(12), 0, 0)
             },
             MATCH_PARENT,
@@ -984,7 +1054,7 @@ internal class HomeView(
     private fun sectionLabel(resId: Int) = TextView(context).apply {
         text = context.getString(resId)
         textSize = 13f
-        setTextColor(muted)
+        setTextColor(GlassConfig.TEXT_SECONDARY)
         typeface = Typeface.create(Typeface.DEFAULT, 600, false)
     }
 
