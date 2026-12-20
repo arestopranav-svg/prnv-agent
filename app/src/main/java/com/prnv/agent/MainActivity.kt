@@ -34,9 +34,19 @@ import com.prnv.agent.art.HomeView
 import com.prnv.agent.art.SetupView
 import com.prnv.agent.art.WelcomeView
 import com.prnv.agent.art.dp
+import com.prnv.agent.core.AgentSpeaker
+import com.prnv.agent.core.OnDeviceWakeWordEngine
 import com.prnv.agent.core.PrnvForeground
 import com.prnv.agent.core.PrnvWindows
+import com.prnv.agent.core.VoiceStateMachine
+import com.prnv.agent.core.WakeWordService
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
     private enum class Page { WELCOME, ACCESS, HOME }
@@ -66,6 +76,12 @@ class MainActivity : ComponentActivity() {
     private var pendingCommand = ""
     private var popup: PopupMenu? = null
     private var dialog: AlertDialog? = null
+    private var pendingMicAction: MicAction? = null
+    private val uiScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private var voiceUiJob: Job? = null
+    private val speaker by lazy { AgentSpeaker(this) }
+
+    private enum class MicAction { START_VOICE_SESSION, ENABLE_WAKE_WORD }
 
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
@@ -137,6 +153,7 @@ class MainActivity : ComponentActivity() {
                 context = this,
                 onStart = ::startAgent,
                 onStop = ::stopAgent,
+                onMicTap = ::onMicButtonTapped,
                 onSaveConfig = { command, apiKey, model ->
                     config.lastCommand = command
                     config.apiKey = apiKey
@@ -146,6 +163,34 @@ class MainActivity : ComponentActivity() {
                     accessStep = AccessStep.INTRO
                     show(Page.ACCESS)
                 },
+                onSubmitAnswer = { answer ->
+                    PrnvForeground.active?.submitUserAnswer(answer)
+                },
+                onWakeToggle = ::onWakeWordToggled,
+                onScreenOffToggle = { enabled ->
+                    config.listenScreenOff = enabled
+                    WakeWordService.active?.updateSensitivity(config.wakeSensitivity)
+                    refresh()
+                },
+                onBootToggle = { enabled ->
+                    config.startOnBoot = enabled
+                    refresh()
+                },
+                onVoiceQuestionsToggle = { enabled ->
+                    config.voiceQuestionsEnabled = enabled
+                    refresh()
+                },
+                onLanguageSelected = { lang ->
+                    config.recognitionLanguage = lang
+                    refresh()
+                },
+                onSensitivitySelected = { sens ->
+                    config.wakeSensitivity = sens
+                    WakeWordService.active?.updateSensitivity(sens)
+                    refresh()
+                },
+                onPickTtsVoice = ::showTtsVoicePicker,
+                onTestTts = ::testTtsVoice,
                 options = ::options
             ).apply {
                 setInitialValues(config.lastCommand, config.apiKey, config.model)
@@ -249,6 +294,8 @@ class MainActivity : ComponentActivity() {
                     controlsEnabled = controlsEnabled,
                     message = status,
                     finalReport = finalReport,
+                    voiceSnap = VoiceStateMachine.ui.value,
+                    config = config,
                     addWidget = if (offerWidget) ::addWidget else null
                 )
             }
@@ -343,6 +390,123 @@ class MainActivity : ComponentActivity() {
                 ).show()
             }
             launchForegroundService()
+        } else if (code == RECORD_AUDIO_REQ) {
+            val action = pendingMicAction
+            pendingMicAction = null
+            if (grants.firstOrNull() == PackageManager.PERMISSION_GRANTED) {
+                when (action) {
+                    MicAction.START_VOICE_SESSION -> launchVoiceSession()
+                    MicAction.ENABLE_WAKE_WORD -> startWakeWordServiceChecked()
+                    null -> Unit
+                }
+            } else {
+                if (action == MicAction.ENABLE_WAKE_WORD) config.wakeWordEnabled = false
+                showError(getString(R.string.mic_permission_denied))
+                refresh()
+            }
+        }
+    }
+
+    private fun onMicButtonTapped() {
+        val activeSession = PrnvForeground.active
+        if (activeSession != null) {
+            startService(Intent(this, PrnvForeground::class.java).setAction(PrnvForeground.ACTION_VOICE_TOGGLE))
+            return
+        }
+        if (config.apiKey.isBlank()) {
+            showError(getString(R.string.error_no_key))
+            return refresh()
+        }
+        if (!controlsEnabled) {
+            showError(getString(R.string.error_access_off))
+            accessStep = AccessStep.INTRO
+            return show(Page.ACCESS)
+        }
+        ensureMicPermission(MicAction.START_VOICE_SESSION) { launchVoiceSession() }
+    }
+
+    private fun launchVoiceSession() {
+        if (!connected) {
+            showError(getString(R.string.error_access_off))
+            return refresh()
+        }
+        finalReport = ""
+        message = "Listening…"
+        val intent = Intent(this, PrnvForeground::class.java)
+            .putExtra(PrnvForeground.EXTRA_START_VOICE, true)
+        startForegroundService(intent)
+        refresh()
+    }
+
+    private fun onWakeWordToggled(enabled: Boolean) {
+        if (!enabled) {
+            config.wakeWordEnabled = false
+            WakeWordService.stopService(this)
+            return refresh()
+        }
+        ensureMicPermission(MicAction.ENABLE_WAKE_WORD) { startWakeWordServiceChecked() }
+    }
+
+    private fun startWakeWordServiceChecked() {
+        val probe = OnDeviceWakeWordEngine(this, config.wakeSensitivity)
+        if (!probe.isAvailable()) {
+            config.wakeWordEnabled = false
+            showError(getString(R.string.on_device_wake_unavailable))
+            return refresh()
+        }
+        config.wakeWordEnabled = true
+        WakeWordService.startFromUserAction(this)
+        refresh()
+    }
+
+    private fun ensureMicPermission(action: MicAction, onGranted: () -> Unit) {
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+            onGranted()
+            return
+        }
+        pendingMicAction = action
+        dialog?.dismiss()
+        dialog = AlertDialog.Builder(this)
+            .setTitle(R.string.mic_permission_title)
+            .setMessage(R.string.mic_permission_rationale)
+            .setPositiveButton(android.R.string.ok) { _, _ ->
+                requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), RECORD_AUDIO_REQ)
+            }
+            .setNegativeButton(android.R.string.cancel) { _, _ ->
+                pendingMicAction = null
+                if (action == MicAction.ENABLE_WAKE_WORD) config.wakeWordEnabled = false
+                refresh()
+            }
+            .show()
+    }
+
+    private fun showTtsVoicePicker() {
+        speaker.listEnglishVoices { voices ->
+            runOnUiThread {
+                if (voices.isEmpty()) {
+                    Toast.makeText(this, R.string.tts_unavailable, Toast.LENGTH_LONG).show()
+                    return@runOnUiThread
+                }
+                val labels = arrayOf("Auto (English female preferred)") + voices.map { "${it.name} (${it.locale.displayCountry})" }.toTypedArray()
+                dialog?.dismiss()
+                dialog = AlertDialog.Builder(this)
+                    .setTitle(R.string.setting_tts_voice)
+                    .setItems(labels) { _, which ->
+                        config.ttsVoiceName = if (which == 0) "" else voices[which - 1].name
+                        speaker.configureVoice(config.ttsVoiceName)
+                        refresh()
+                    }
+                    .show()
+            }
+        }
+    }
+
+    private fun testTtsVoice() {
+        uiScope.launch {
+            val spoke = speaker.speakAndWait(getString(R.string.tts_test_phrase), config.ttsVoiceName)
+            if (!spoke) {
+                Toast.makeText(this@MainActivity, R.string.tts_unavailable, Toast.LENGTH_LONG).show()
+            }
         }
     }
 
@@ -476,6 +640,16 @@ class MainActivity : ComponentActivity() {
         super.onResume()
         visible.value = this
         refresh()
+        voiceUiJob?.cancel()
+        voiceUiJob = uiScope.launch {
+            VoiceStateMachine.ui.collect { refresh() }
+        }
+        if (intent?.getBooleanExtra(EXTRA_START_WAKE_PROMPT, false) == true) {
+            intent.removeExtra(EXTRA_START_WAKE_PROMPT)
+            if (config.wakeWordEnabled && WakeWordService.active == null) {
+                ensureMicPermission(MicAction.ENABLE_WAKE_WORD) { startWakeWordServiceChecked() }
+            }
+        }
         if (widgetStart) {
             widgetStart = false
             if (page == Page.HOME && !live && !pendingStart) {
@@ -488,6 +662,8 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onPause() {
+        voiceUiJob?.cancel()
+        voiceUiJob = null
         main.removeCallbacks(reconnectTimeout)
         popup?.dismiss()
         offerWidget = false
@@ -497,11 +673,15 @@ class MainActivity : ComponentActivity() {
 
     override fun onDestroy() {
         dialog?.dismiss()
+        speaker.release()
+        uiScope.cancel()
         super.onDestroy()
     }
 
     companion object {
+        const val EXTRA_START_WAKE_PROMPT = "start_wake_prompt"
         private const val NOTIFICATIONS = 1
+        private const val RECORD_AUDIO_REQ = 2
         private val visible = MutableStateFlow<MainActivity?>(null)
         private var message = ""
         private var finalReport = ""

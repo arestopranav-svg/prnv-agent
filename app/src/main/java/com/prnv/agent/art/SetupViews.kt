@@ -30,11 +30,15 @@ import android.widget.ImageButton
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
+import android.widget.Switch
 import android.widget.TextView
 import android.widget.VideoView
 import androidx.core.net.toUri
 import com.prnv.agent.AccessGuide
+import com.prnv.agent.AgentConfig
 import com.prnv.agent.R
+import com.prnv.agent.core.VoiceBarsView
+import com.prnv.agent.core.VoiceStateMachine
 import kotlin.math.roundToInt
 
 internal fun Context.dp(value: Int) = (resources.displayMetrics.density * value).roundToInt()
@@ -436,11 +440,22 @@ internal class HomeView(
     context: Context,
     private val onStart: (command: String, apiKey: String, model: String) -> Unit,
     private val onStop: () -> Unit,
+    private val onMicTap: () -> Unit,
     private val onSaveConfig: (command: String, apiKey: String, model: String) -> Unit,
     private val onOpenAccessibility: () -> Unit,
+    private val onSubmitAnswer: (String) -> Unit,
+    private val onWakeToggle: (Boolean) -> Unit,
+    private val onScreenOffToggle: (Boolean) -> Unit,
+    private val onBootToggle: (Boolean) -> Unit,
+    private val onVoiceQuestionsToggle: (Boolean) -> Unit,
+    private val onLanguageSelected: (String) -> Unit,
+    private val onSensitivitySelected: (String) -> Unit,
+    private val onPickTtsVoice: () -> Unit,
+    private val onTestTts: () -> Unit,
     options: (View) -> Unit
 ) : LinearLayout(context) {
     private var suppressWatchers = false
+    private var suppressToggles = false
 
     private val menu = ImageButton(context).apply {
         setImageResource(R.drawable.more)
@@ -493,12 +508,178 @@ internal class HomeView(
         contentDescription = context.getString(R.string.start_session_desc)
     }
 
+    private val micButton = context.pill(
+        context.getString(R.string.mic_button),
+        primary = false,
+        bgColor = 0xff1f5ea8.toInt()
+    ) { onMicTap() }.apply {
+        contentDescription = context.getString(R.string.mic_button)
+    }
+
     private val stopButton = context.pill(
         context.getString(R.string.stop_agent),
         primary = false,
         bgColor = stopRed
     ) { onStop() }.apply {
         contentDescription = context.getString(R.string.stop_session)
+    }
+
+    private val voiceBars = VoiceBarsView(context)
+
+    private val voiceStateText = TextView(context).apply {
+        textSize = 13f
+        setTextColor(0xff9cc7ff.toInt())
+        typeface = Typeface.create(Typeface.DEFAULT, 600, false)
+    }
+
+    private val transcriptView = TextView(context).apply {
+        textSize = 14f
+        setTextColor(Color.WHITE)
+        setLineSpacing(context.dp(2).toFloat(), 1f)
+    }
+
+    private val queueView = TextView(context).apply {
+        textSize = 12f
+        setTextColor(0xffffd180.toInt())
+        visibility = GONE
+    }
+
+    private val voiceCard = LinearLayout(context).apply {
+        orientation = VERTICAL
+        setPadding(context.dp(14), context.dp(10), context.dp(14), context.dp(10))
+        background = GradientDrawable().apply {
+            cornerRadius = context.dp(14).toFloat()
+            setColor(0xff131a26.toInt())
+            setStroke(context.dp(1), 0xff284673.toInt())
+        }
+        addView(
+            LinearLayout(context).apply {
+                orientation = HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                addView(voiceStateText, LayoutParams(0, WRAP_CONTENT, 1f))
+                addView(voiceBars, LayoutParams(context.dp(46), context.dp(20)))
+            },
+            MATCH_PARENT,
+            WRAP_CONTENT
+        )
+        addView(
+            transcriptView,
+            LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(6) }
+        )
+        addView(
+            queueView,
+            LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(6) }
+        )
+        visibility = GONE
+    }
+
+    private val questionText = TextView(context).apply {
+        textSize = 14f
+        setTextColor(Color.WHITE)
+        setLineSpacing(context.dp(2).toFloat(), 1f)
+    }
+
+    private val answerField = context.fieldBox(
+        context.getString(R.string.answer_hint),
+        InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES,
+        lines = 1
+    )
+
+    private val questionCard = LinearLayout(context).apply {
+        orientation = VERTICAL
+        setPadding(context.dp(14), context.dp(12), context.dp(14), context.dp(12))
+        background = GradientDrawable().apply {
+            cornerRadius = context.dp(14).toFloat()
+            setColor(0xff231d13.toInt())
+            setStroke(context.dp(1), 0xffffb74d.toInt())
+        }
+        addView(questionText, MATCH_PARENT, WRAP_CONTENT)
+        addView(
+            answerField,
+            LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(8) }
+        )
+        addView(
+            LinearLayout(context).apply {
+                orientation = HORIZONTAL
+                addView(
+                    context.pill(context.getString(R.string.send_answer), primary = false, bgColor = accentBlue) {
+                        val txt = answerField.text.toString().trim()
+                        if (txt.isNotEmpty()) {
+                            answerField.setText("")
+                            onSubmitAnswer(txt)
+                        }
+                    },
+                    LayoutParams(0, WRAP_CONTENT, 1f).apply { marginEnd = context.dp(8) }
+                )
+                addView(
+                    context.pill(context.getString(R.string.mic_button), primary = false, bgColor = 0xff1f5ea8.toInt()) {
+                        onMicTap()
+                    },
+                    LayoutParams(0, WRAP_CONTENT, 1f)
+                )
+            },
+            LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(8) }
+        )
+        visibility = GONE
+    }
+
+    private val wakeSwitch = Switch(context).apply {
+        text = context.getString(R.string.setting_wake_word)
+        setTextColor(ink)
+        minimumHeight = context.dp(48)
+        setOnCheckedChangeListener { _, checked -> if (!suppressToggles) onWakeToggle(checked) }
+    }
+    private val screenOffSwitch = Switch(context).apply {
+        text = context.getString(R.string.setting_screen_off)
+        setTextColor(ink)
+        minimumHeight = context.dp(48)
+        setOnCheckedChangeListener { _, checked -> if (!suppressToggles) onScreenOffToggle(checked) }
+    }
+    private val bootSwitch = Switch(context).apply {
+        text = context.getString(R.string.setting_start_on_boot)
+        setTextColor(ink)
+        minimumHeight = context.dp(48)
+        setOnCheckedChangeListener { _, checked -> if (!suppressToggles) onBootToggle(checked) }
+    }
+    private val voiceQuestionsSwitch = Switch(context).apply {
+        text = context.getString(R.string.setting_voice_questions)
+        setTextColor(ink)
+        minimumHeight = context.dp(48)
+        setOnCheckedChangeListener { _, checked -> if (!suppressToggles) onVoiceQuestionsToggle(checked) }
+    }
+    private val wakeStatusLabel = TextView(context).apply {
+        textSize = 12f
+        setTextColor(muted)
+        setLineSpacing(context.dp(2).toFloat(), 1f)
+    }
+    private val langEnBtn = chipButton("English IN") { onLanguageSelected(AgentConfig.DEFAULT_LANG) }
+    private val langHiBtn = chipButton("Hindi") { onLanguageSelected(AgentConfig.LANG_HINDI) }
+    private val langAsBtn = chipButton("Assamese") { onLanguageSelected(AgentConfig.LANG_ASSAMESE) }
+    private val sensLowBtn = chipButton("Low") { onSensitivitySelected(AgentConfig.SENSITIVITY_LOW) }
+    private val sensMedBtn = chipButton("Medium") { onSensitivitySelected(AgentConfig.SENSITIVITY_MEDIUM) }
+    private val sensHighBtn = chipButton("High") { onSensitivitySelected(AgentConfig.SENSITIVITY_HIGH) }
+    private val ttsVoiceLabel = TextView(context).apply {
+        textSize = 12f
+        setTextColor(muted)
+    }
+
+    private fun chipButton(label: String, onTap: () -> Unit): Button = Button(context).apply {
+        text = label
+        isAllCaps = false
+        textSize = 12f
+        minimumHeight = context.dp(48)
+        setTextColor(Color.WHITE)
+        setPadding(context.dp(8), context.dp(4), context.dp(8), context.dp(4))
+        background = GradientDrawable().apply {
+            cornerRadius = context.dp(12).toFloat()
+            setColor(0xff25252e.toInt())
+        }
+        setOnClickListener { onTap() }
+    }
+
+    private fun highlightChip(btn: Button, selected: Boolean) {
+        (btn.background as? GradientDrawable)?.setColor(if (selected) accentBlue else 0xff25252e.toInt())
+        btn.setTextColor(if (selected) Color.BLACK else Color.WHITE)
     }
 
     private val statusLine = TextView(context).apply {
@@ -647,16 +828,30 @@ internal class HomeView(
             orientation = HORIZONTAL
             addView(
                 startButton,
-                LayoutParams(0, WRAP_CONTENT, 1f).apply { marginEnd = context.dp(10) }
+                LayoutParams(0, WRAP_CONTENT, 1.1f).apply { marginEnd = context.dp(8) }
+            )
+            addView(
+                micButton,
+                LayoutParams(0, WRAP_CONTENT, 0.9f).apply { marginEnd = context.dp(8) }
             )
             addView(
                 stopButton,
-                LayoutParams(0, WRAP_CONTENT, 1f)
+                LayoutParams(0, WRAP_CONTENT, 0.9f)
             )
         }
         addView(
             buttonsRow,
             LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(18) }
+        )
+
+        addView(
+            voiceCard,
+            LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(12) }
+        )
+
+        addView(
+            questionCard,
+            LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(12) }
         )
 
         addView(
@@ -672,6 +867,82 @@ internal class HomeView(
         addView(
             reportView,
             LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(6) }
+        )
+
+        val settingsCard = LinearLayout(context).apply {
+            orientation = VERTICAL
+            setPadding(context.dp(14), context.dp(12), context.dp(14), context.dp(12))
+            background = GradientDrawable().apply {
+                cornerRadius = context.dp(14).toFloat()
+                setColor(surface)
+                setStroke(context.dp(1), strokeColor)
+            }
+            addView(sectionLabel(R.string.voice_settings_title), MATCH_PARENT, WRAP_CONTENT)
+            addView(wakeSwitch, MATCH_PARENT, WRAP_CONTENT)
+            addView(screenOffSwitch, MATCH_PARENT, WRAP_CONTENT)
+            addView(bootSwitch, MATCH_PARENT, WRAP_CONTENT)
+            addView(voiceQuestionsSwitch, MATCH_PARENT, WRAP_CONTENT)
+            addView(
+                wakeStatusLabel,
+                LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(4) }
+            )
+            addView(
+                sectionLabel(R.string.setting_language),
+                LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(10) }
+            )
+            addView(
+                LinearLayout(context).apply {
+                    orientation = HORIZONTAL
+                    addView(langEnBtn, LayoutParams(0, WRAP_CONTENT, 1f).apply { marginEnd = context.dp(6) })
+                    addView(langHiBtn, LayoutParams(0, WRAP_CONTENT, 1f).apply { marginEnd = context.dp(6) })
+                    addView(langAsBtn, LayoutParams(0, WRAP_CONTENT, 1f))
+                },
+                LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(6) }
+            )
+            addView(
+                sectionLabel(R.string.setting_sensitivity),
+                LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(10) }
+            )
+            addView(
+                LinearLayout(context).apply {
+                    orientation = HORIZONTAL
+                    addView(sensLowBtn, LayoutParams(0, WRAP_CONTENT, 1f).apply { marginEnd = context.dp(6) })
+                    addView(sensMedBtn, LayoutParams(0, WRAP_CONTENT, 1f).apply { marginEnd = context.dp(6) })
+                    addView(sensHighBtn, LayoutParams(0, WRAP_CONTENT, 1f))
+                },
+                LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(6) }
+            )
+            addView(
+                ttsVoiceLabel,
+                LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(10) }
+            )
+            addView(
+                LinearLayout(context).apply {
+                    orientation = HORIZONTAL
+                    addView(
+                        chipButton(context.getString(R.string.setting_tts_voice)) { onPickTtsVoice() },
+                        LayoutParams(0, WRAP_CONTENT, 1f).apply { marginEnd = context.dp(6) }
+                    )
+                    addView(
+                        chipButton(context.getString(R.string.test_voice)) { onTestTts() },
+                        LayoutParams(0, WRAP_CONTENT, 1f)
+                    )
+                },
+                LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(6) }
+            )
+            addView(
+                TextView(context).apply {
+                    text = context.getString(R.string.battery_tip)
+                    textSize = 11f
+                    setTextColor(muted)
+                    setLineSpacing(context.dp(2).toFloat(), 1f)
+                },
+                LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(10) }
+            )
+        }
+        addView(
+            settingsCard,
+            LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(16) }
         )
 
         addView(
@@ -731,6 +1002,8 @@ internal class HomeView(
         controlsEnabled: Boolean,
         message: String,
         finalReport: String = "",
+        voiceSnap: VoiceStateMachine.UiSnapshot = VoiceStateMachine.UiSnapshot(),
+        config: AgentConfig? = null,
         addWidget: (() -> Unit)? = null
     ) {
         val busy = live || pending
@@ -738,6 +1011,8 @@ internal class HomeView(
         startButton.alpha = if (busy) 0.45f else 1f
         stopButton.isEnabled = busy
         stopButton.alpha = if (busy) 1f else 0.45f
+        micButton.isEnabled = true
+        micButton.alpha = 1f
         commandField.isEnabled = !busy
         apiKeyField.isEnabled = !busy
         modelField.isEnabled = !busy
@@ -747,6 +1022,39 @@ internal class HomeView(
             accessBanner.visibility = VISIBLE
         } else {
             accessBanner.visibility = GONE
+        }
+
+        val showVoiceCard = voiceSnap.state != VoiceStateMachine.State.IDLE ||
+            voiceSnap.liveTranscript.isNotBlank() ||
+            voiceSnap.queue.isNotEmpty()
+        voiceCard.visibility = if (showVoiceCard) VISIBLE else GONE
+        voiceStateText.text = when (voiceSnap.state) {
+            VoiceStateMachine.State.IDLE -> "Idle"
+            VoiceStateMachine.State.WAKE_LISTENING -> "Wake word listening (offline)"
+            VoiceStateMachine.State.LISTENING_COMMAND -> "Listening…"
+            VoiceStateMachine.State.TASK_RUNNING -> "Working…"
+            VoiceStateMachine.State.ASKING -> "Asking…"
+            VoiceStateMachine.State.CONFIRMING -> "Confirming…"
+            VoiceStateMachine.State.SPEAKING -> "Speaking…"
+        }
+        voiceBars.setScalarLevel(voiceSnap.rmsLevel)
+        transcriptView.text = voiceSnap.liveTranscript.ifBlank {
+            if (voiceSnap.state == VoiceStateMachine.State.LISTENING_COMMAND) "Speak now…" else ""
+        }
+        transcriptView.visibility = if (transcriptView.text.isNotBlank()) VISIBLE else GONE
+        if (voiceSnap.queue.isNotEmpty()) {
+            queueView.text = "${context.getString(R.string.queue_label, voiceSnap.queue.size)} ${voiceSnap.queue.joinToString(" | ")}"
+            queueView.visibility = VISIBLE
+        } else {
+            queueView.visibility = GONE
+        }
+
+        val pq = voiceSnap.pendingQuestion
+        if (pq != null) {
+            questionText.text = pq.question
+            questionCard.visibility = VISIBLE
+        } else {
+            questionCard.visibility = GONE
         }
 
         statusLine.text = message.ifBlank { context.getString(R.string.status_idle) }
@@ -759,6 +1067,28 @@ internal class HomeView(
             reportView.text = ""
             reportView.visibility = GONE
         }
+
+        if (config != null) {
+            suppressToggles = true
+            wakeSwitch.isChecked = config.wakeWordEnabled
+            screenOffSwitch.isChecked = config.listenScreenOff
+            bootSwitch.isChecked = config.startOnBoot
+            voiceQuestionsSwitch.isChecked = config.voiceQuestionsEnabled
+            highlightChip(langEnBtn, config.recognitionLanguage == AgentConfig.DEFAULT_LANG)
+            highlightChip(langHiBtn, config.recognitionLanguage == AgentConfig.LANG_HINDI)
+            highlightChip(langAsBtn, config.recognitionLanguage == AgentConfig.LANG_ASSAMESE)
+            highlightChip(sensLowBtn, config.wakeSensitivity == AgentConfig.SENSITIVITY_LOW)
+            highlightChip(sensMedBtn, config.wakeSensitivity == AgentConfig.SENSITIVITY_MEDIUM)
+            highlightChip(sensHighBtn, config.wakeSensitivity == AgentConfig.SENSITIVITY_HIGH)
+            ttsVoiceLabel.text = "TTS voice: ${config.ttsVoiceName.ifBlank { "Auto (English female preferred)" }}"
+            wakeStatusLabel.text = if (voiceSnap.wakeStatus.isNotBlank()) {
+                "Wake status: ${voiceSnap.wakeStatus}"
+            } else {
+                "Wake status: ${if (config.wakeWordEnabled) "Active" else "Off"}"
+            }
+            suppressToggles = false
+        }
+
         if (addWidget != null && !busy) {
             widgetOffer.visibility = VISIBLE
             widgetOffer.setOnClickListener { addWidget() }

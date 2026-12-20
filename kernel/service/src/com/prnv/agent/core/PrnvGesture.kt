@@ -36,6 +36,13 @@ internal class PrnvGesture(
         return dispatch(StrokeDescription(path, 0, TAP_DURATION_MS))
     }
 
+    suspend fun longPressPixels(px: Int, py: Int, durationMs: Long = AgentConstants.TERMINAL_LONG_PRESS_MS): Boolean {
+        val cx = px.coerceIn(screen.left, (screen.right - 1).coerceAtLeast(screen.left))
+        val cy = py.coerceIn(screen.top, (screen.bottom - 1).coerceAtLeast(screen.top))
+        val path = Path().apply { moveTo(cx.toFloat(), cy.toFloat()) }
+        return dispatch(StrokeDescription(path, 0, durationMs))
+    }
+
     suspend fun tapNormalized(normX: Int, normY: Int): Boolean {
         val (px, py) = toScreenPixels(normX, normY)
         return tapPixels(px, py)

@@ -76,7 +76,11 @@ internal object AgentSafety {
         targetNodeText: String?,
         targetNodeDesc: String?
     ): ConfirmationRequest? {
-        if (action.type in setOf("done", "wait", "back", "home", "send")) return null
+        if (action.type in setOf("done", "wait", "back", "home", "send", "ask_user")) return null
+
+        if (action.type == "terminal_type") {
+            return classifyTerminalCommand(action.command)
+        }
 
         val modelRisk = when (action.risk.lowercase()) {
             "delete" -> Risk.DELETE
@@ -191,5 +195,90 @@ internal object AgentSafety {
             }
         }.ifBlank { "Action: ${action.type}" }
         return ConfirmationRequest(risk, title, detail)
+    }
+
+    /**
+     * Checks an exact shell command before pasting into Termux.
+     * Splits on ; && || | and subshell boundaries and requires confirmation ONLY for dangerous operations.
+     */
+    fun classifyTerminalCommand(rawCommand: String): ConfirmationRequest? {
+        val command = rawCommand.trim()
+        if (command.isEmpty()) return null
+
+        val forkBomb = Regex(""":\s*\(\s*\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:""")
+        if (forkBomb.containsMatchIn(command)) {
+            return ConfirmationRequest(Risk.DELETE, "Confirm terminal command?", "Dangerous command (fork bomb):\n$command")
+        }
+
+        val redirectDev = Regex(""">{1,2}\s*/dev/(?:sd|hd|nvme|mmcblk|vd|block|loop|zero|mem|kmem)[^\s]*""", RegexOption.IGNORE_CASE)
+        if (redirectDev.containsMatchIn(command)) {
+            return ConfirmationRequest(Risk.DELETE, "Confirm terminal command?", "Writes to /dev block device:\n$command")
+        }
+
+        val segments = splitShellSegments(command)
+        val rmRecursiveForce = Regex("""\brm\b[^;\n]*\s-(?:[a-zA-Z]*r[a-zA-Z]*f|[a-zA-Z]*f[a-zA-Z]*r)\b""")
+        val systemDanger = Regex("""(^|\s)(mkfs(?:\.[a-z0-9]+)?|dd|shutdown|reboot|poweroff|halt)\b""")
+        val deleteCmd = Regex("""(^|\s)(rm|rmdir|shred|truncate)\b""")
+        val findDelete = Regex("""\bfind\b.*\s-delete\b""")
+
+        for (seg in segments) {
+            val s = seg.trim()
+            if (s.isEmpty()) continue
+            if (rmRecursiveForce.containsMatchIn(s)) {
+                return ConfirmationRequest(Risk.DELETE, "Confirm terminal command?", "Recursive force delete:\n$command")
+            }
+            if (systemDanger.containsMatchIn(s)) {
+                return ConfirmationRequest(Risk.DELETE, "Confirm terminal command?", "System/disk command:\n$command")
+            }
+            if (findDelete.containsMatchIn(s)) {
+                if (targetsOutsideTermuxHome(s)) {
+                    return ConfirmationRequest(Risk.DELETE, "Confirm terminal command?", "Deletes files outside Termux home:\n$command")
+                }
+            }
+            if (deleteCmd.containsMatchIn(s)) {
+                if (targetsOutsideTermuxHome(s)) {
+                    return ConfirmationRequest(Risk.DELETE, "Confirm terminal command?", "Deletes/truncates outside Termux home:\n$command")
+                }
+            }
+        }
+        return null
+    }
+
+    private fun splitShellSegments(command: String): List<String> {
+        val result = mutableListOf<String>()
+        val normalized = command
+            .replace("$(", "\n")
+            .replace("`", "\n")
+            .replace("(", "\n")
+            .replace(")", "\n")
+        for (part in normalized.split(Regex("""&&|\|\||[;|\n]"""))) {
+            val trimmed = part.trim()
+            if (trimmed.isNotEmpty()) result.add(trimmed)
+        }
+        return result
+    }
+
+    private fun targetsOutsideTermuxHome(segment: String): Boolean {
+        val tokens = segment.split(Regex("""\s+"""))
+            .drop(1) // command name
+            .filter { it.isNotBlank() && !it.startsWith("-") }
+        if (tokens.isEmpty()) return false
+        for (tok in tokens) {
+            val unquoted = tok.trim('"', '\'')
+            if (unquoted.startsWith("/")) {
+                val home = AgentConstants.TERMUX_HOME_PATH
+                if (unquoted != home && !unquoted.startsWith("$home/")) return true
+            }
+            if (unquoted.startsWith("..") || unquoted.contains("/../") || unquoted.endsWith("/..")) {
+                return true
+            }
+            if (unquoted.startsWith("$") &&
+                !unquoted.startsWith("\$HOME") &&
+                !unquoted.startsWith("\${HOME}")
+            ) {
+                return true
+            }
+        }
+        return false
     }
 }

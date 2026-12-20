@@ -34,6 +34,7 @@ internal class GeminiGate(
         findings: List<String>,
         step: Int,
         maxSteps: Int,
+        sessionContext: String = "",
         onStatus: (String) -> Unit
     ): GeminiClient.Outcome = executeWithRetries(onStatus) { connHolder ->
         client.nextTurn(
@@ -46,6 +47,7 @@ internal class GeminiGate(
             findings = findings,
             step = step,
             maxSteps = maxSteps,
+            sessionContext = sessionContext,
             connectionHolder = connHolder
         )
     }

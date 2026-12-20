@@ -49,10 +49,37 @@ internal object AgentConstants {
     const val SCREENSHOT_MAX_LOCAL_RETRIES = 4
     const val OVERLAY_HIDE_SETTLE_MS = 50L
 
+    // Terminal packages (use terminal_type clipboard paste instead of editable typing).
+    val TERMINAL_PACKAGES = setOf("com.termux")
+    const val TERMUX_HOME_PATH = "/data/data/com.termux/files/home"
+    const val TERMINAL_PASTE_SETTLE_MS = 350L
+    const val TERMINAL_OUTPUT_SETTLE_MS = 650L
+    const val TERMINAL_LONG_PRESS_MS = 650L
+
+    // Voice, session, queue, and wake-word limits.
+    const val MAX_COMMAND_QUEUE = 3
+    const val MAX_SESSION_CONTEXT_ITEMS = 5
+    const val SESSION_IDLE_TIMEOUT_MS = 30_000L
+    const val ASK_USER_TIMEOUT_MS = 30_000L
+    const val CONFIRM_VOICE_TIMEOUT_MS = 20_000L
+    const val WAKE_COMMAND_TIMEOUT_MS = 5_000L
+    const val LOCKED_QUEUE_TIMEOUT_MS = 60_000L
+    const val WAKE_COOLDOWN_MS = 3_000L
+    const val TTS_POST_SPEECH_GUARD_MS = 500L
+    const val SPEECH_SILENCE_HINT_MS = 1_800L
+    const val MAX_UNCLEAR_SPEECH_FAILURES = 3
+    const val SPEECH_RETRY_BACKOFF_MIN_MS = 700L
+    const val SPEECH_RETRY_BACKOFF_MAX_MS = 6_000L
+
+    // Wake word VAD sensitivity thresholds (RMS normalized 0..1).
+    const val WAKE_VAD_LOW = 0.14f
+    const val WAKE_VAD_MEDIUM = 0.09f
+    const val WAKE_VAD_HIGH = 0.055f
+
     // Memory & report limits.
-    const val MAX_FINDINGS = 24
+    const val MAX_FINDINGS = 8
     const val MAX_FINDING_CHARS = 180
-    const val MAX_FINDINGS_TOTAL_CHARS = 2_400
+    const val MAX_FINDINGS_TOTAL_CHARS = 1_600
     const val MAX_HISTORY_ITEMS = 20
     const val SHORT_REPORT_MIN_CHARS = 90
 
@@ -60,6 +87,6 @@ internal object AgentConstants {
     const val EDGE_BUBBLE_DP = 38
     const val ANNOUNCEMENT_MS = 2_400L
 
-    // Safe log tag (never log API keys or screen contents).
+    // Safe log tag (never log API keys, transcripts, or screen contents).
     const val LOG_TAG = "PRNVAgent"
 }

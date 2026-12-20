@@ -37,7 +37,8 @@ internal class AgentEdgeControls(
     initialEdgeSide: Int,
     initialYFraction: Float,
     private val onStopRequested: () -> Unit,
-    private val onPositionSaved: (edgeSide: Int, yFraction: Float) -> Unit
+    private val onPositionSaved: (edgeSide: Int, yFraction: Float) -> Unit,
+    private val onMicRequested: () -> Unit = {}
 ) : AutoCloseable {
     private val wm = ax.getSystemService(WindowManager::class.java)!!
     private val density = ax.resources.displayMetrics.density
@@ -107,6 +108,27 @@ internal class AgentEdgeControls(
         text = statusText
     }
 
+    private val voiceBars = VoiceBarsView(ax)
+
+    private val panelTranscript = TextView(ax).apply {
+        textSize = 12f
+        setTextColor(0xffc9e1ff.toInt())
+        maxLines = 3
+        ellipsize = TextUtils.TruncateAt.START
+        visibility = View.GONE
+    }
+
+    private val panelQueue = TextView(ax).apply {
+        textSize = 11f
+        setTextColor(0xffffd180.toInt())
+        maxLines = 2
+        visibility = View.GONE
+    }
+
+    private val micButton = actionButton(ax.getString(R.string.mic_button), 0xff1f5ea8.toInt()) {
+        onMicRequested()
+    }
+
     private val stopButton = actionButton(ax.getString(R.string.stop_agent), 0xffb3261e.toInt()) {
         onStopRequested()
     }
@@ -125,25 +147,42 @@ internal class AgentEdgeControls(
             setStroke(dp(1), 0x44ffffff)
         }
         addView(
-            TextView(ax).apply {
-                text = ax.getString(R.string.app_name)
-                textSize = 12f
-                typeface = Typeface.create(Typeface.DEFAULT, 700, false)
-                setTextColor(0xff9cc7ff.toInt())
+            LinearLayout(ax).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                addView(
+                    TextView(ax).apply {
+                        text = ax.getString(R.string.app_name)
+                        textSize = 12f
+                        typeface = Typeface.create(Typeface.DEFAULT, 700, false)
+                        setTextColor(0xff9cc7ff.toInt())
+                    },
+                    LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f)
+                )
+                addView(voiceBars, LinearLayout.LayoutParams(dp(34), dp(16)))
             },
-            LinearLayout.LayoutParams(dp(190), WRAP_CONTENT)
+            LinearLayout.LayoutParams(dp(210), WRAP_CONTENT)
         )
         addView(
             panelStatus,
-            LinearLayout.LayoutParams(dp(190), WRAP_CONTENT).apply { topMargin = dp(4) }
+            LinearLayout.LayoutParams(dp(210), WRAP_CONTENT).apply { topMargin = dp(4) }
+        )
+        addView(
+            panelTranscript,
+            LinearLayout.LayoutParams(dp(210), WRAP_CONTENT).apply { topMargin = dp(4) }
+        )
+        addView(
+            panelQueue,
+            LinearLayout.LayoutParams(dp(210), WRAP_CONTENT).apply { topMargin = dp(4) }
         )
         addView(
             LinearLayout(ax).apply {
                 orientation = LinearLayout.HORIZONTAL
-                addView(stopButton, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginEnd = dp(6) })
+                addView(micButton, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginEnd = dp(5) })
+                addView(stopButton, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginEnd = dp(5) })
                 addView(collapseButton, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
             },
-            LinearLayout.LayoutParams(dp(190), WRAP_CONTENT).apply { topMargin = dp(8) }
+            LinearLayout.LayoutParams(dp(210), WRAP_CONTENT).apply { topMargin = dp(8) }
         )
     }
 
@@ -293,6 +332,27 @@ internal class AgentEdgeControls(
         (statusDot.background as? GradientDrawable)?.setColor(dotColor)
     }
 
+    fun setLiveVoice(transcript: String, rmsLevel: Float, queueCount: Int) {
+        if (closed) return
+        voiceBars.setScalarLevel(rmsLevel)
+        if (transcript.isNotBlank()) {
+            panelTranscript.text = transcript
+            panelTranscript.visibility = View.VISIBLE
+        } else {
+            panelTranscript.visibility = View.GONE
+        }
+        if (queueCount > 0) {
+            panelQueue.text = "Queued: $queueCount/${AgentConstants.MAX_COMMAND_QUEUE}"
+            panelQueue.visibility = View.VISIBLE
+        } else {
+            panelQueue.visibility = View.GONE
+        }
+    }
+
+    fun answerConfirmationExternally(approved: Boolean) {
+        answerConfirm(approved)
+    }
+
     fun setHiddenForCapture(hidden: Boolean) {
         if (closed || hiddenForCapture == hidden) return
         hiddenForCapture = hidden
@@ -314,6 +374,7 @@ internal class AgentEdgeControls(
     suspend fun requestConfirmation(
         title: String,
         body: String,
+        timeoutMs: Long = AgentConstants.CONFIRM_TIMEOUT_MS,
         onCountdownUpdate: (String) -> Unit
     ): Boolean {
         if (closed) return false
@@ -321,7 +382,7 @@ internal class AgentEdgeControls(
         setStatus(title, 0xffffb74d.toInt())
         confirmTitle.text = title
         confirmBody.text = body
-        confirmCountdown.text = "Auto-No in ${AgentConstants.CONFIRM_TIMEOUT_MS / 1000}s"
+        confirmCountdown.text = "Auto-No in ${timeoutMs / 1000}s"
         renderConfirm(true)
 
         return try {
@@ -333,7 +394,7 @@ internal class AgentEdgeControls(
                     activeConfirmCallback = null
                 }
                 val ticker = object : Runnable {
-                    var remainingMs = AgentConstants.CONFIRM_TIMEOUT_MS
+                    var remainingMs = timeoutMs
                     override fun run() {
                         if (!cont.isActive || closed) return
                         if (remainingMs <= 0L) {
@@ -393,9 +454,9 @@ internal class AgentEdgeControls(
                 params.y = (screenH / 4).coerceAtLeast(dp(64))
             }
             expanded -> {
-                val panelW = dp(214)
+                val panelW = dp(234)
                 params.x = if (edgeSide < 0) dp(8) else (screenW - panelW - dp(8)).coerceAtLeast(dp(8))
-                val usableH = (screenH - dp(120)).coerceAtLeast(1)
+                val usableH = (screenH - dp(150)).coerceAtLeast(1)
                 params.y = (usableH * yFraction).roundToInt().coerceIn(dp(48), usableH)
             }
             else -> {

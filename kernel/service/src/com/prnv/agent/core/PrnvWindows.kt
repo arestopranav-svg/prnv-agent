@@ -3,10 +3,14 @@ package com.prnv.agent.core
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.InputMethod
 import android.app.KeyguardManager
+import android.content.ClipData
+import android.content.ClipDescription
+import android.content.ClipboardManager
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Rect
+import android.os.PersistableBundle
 import android.os.PowerManager
 import android.text.InputType
 import android.util.Base64
@@ -615,6 +619,143 @@ class PrnvWindows : AccessibilityService() {
         val connection = (if (ime.currentInputStarted) ime.currentInputConnection else null) ?: return false
         connection.performEditorAction(EditorInfo.IME_ACTION_SEND)
         return true
+    }
+
+    /** Marks clipboard clip as sensitive on API 33+ so Android suppresses the floating preview. */
+    fun setSensitiveClipboard(text: String) {
+        val cm = getSystemService(ClipboardManager::class.java) ?: return
+        val clip = ClipData.newPlainText("prnv_term", text)
+        clip.description.extras = PersistableBundle().apply {
+            putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true)
+        }
+        runCatching { cm.setPrimaryClip(clip) }
+    }
+
+    fun clearClipboard() {
+        val cm = getSystemService(ClipboardManager::class.java) ?: return
+        runCatching { cm.clearPrimaryClip() }
+    }
+
+    /** Attempts ACTION_PASTE only if the focused or terminal node explicitly advertises it. */
+    fun tryActionPasteOnTerminal(): Boolean {
+        val candidates = mutableListOf<AccessibilityNodeInfo>()
+        findFocus(AccessibilityNodeInfo.FOCUS_INPUT)?.let(candidates::add)
+        activeAppRoot()?.let { root ->
+            val queue = ArrayDeque<AccessibilityNodeInfo>()
+            queue.add(root)
+            var visited = 0
+            while (queue.isNotEmpty() && visited < 80) {
+                val n = queue.removeFirst()
+                visited++
+                if (n.actionList.any { it.id == AccessibilityNodeInfo.ACTION_PASTE }) {
+                    candidates.add(n)
+                }
+                for (i in 0 until n.childCount) n.getChild(i)?.let(queue::addLast)
+            }
+        }
+        for (node in candidates) {
+            if (!runCatching { node.refresh() }.getOrDefault(false)) continue
+            val supportsPaste = node.actionList.any { it.id == AccessibilityNodeInfo.ACTION_PASTE }
+            if (supportsPaste && node.performAction(AccessibilityNodeInfo.ACTION_PASTE)) {
+                return true
+            }
+        }
+        return false
+    }
+
+    /** Searches ALL interactive windows (popups live in separate windows) for a "Paste" button. */
+    fun findPasteNodeAcrossAllWindows(): NodeSnapshot? {
+        val rect = Rect()
+        val pasteRegex = Regex("""^(paste|paste\s+text|paste\s+here)$""", RegexOption.IGNORE_CASE)
+        for (win in windows) {
+            val root = win.root ?: continue
+            if (root.packageName?.toString() == AgentConstants.OWN_PACKAGE) continue
+            val queue = ArrayDeque<AccessibilityNodeInfo>()
+            queue.add(root)
+            var visited = 0
+            while (queue.isNotEmpty() && visited < 120) {
+                val node = queue.removeFirst()
+                visited++
+                for (i in 0 until node.childCount) node.getChild(i)?.let(queue::addLast)
+                if (!node.isVisibleToUser || !node.isEnabled) continue
+                val t = node.text?.toString().orEmpty().trim()
+                val d = node.contentDescription?.toString().orEmpty().trim()
+                if (pasteRegex.matches(t) || pasteRegex.matches(d)) {
+                    node.getBoundsInScreen(rect)
+                    if (rect.width() > 0 && rect.height() > 0) {
+                        return NodeSnapshot(
+                            index = -1,
+                            text = t,
+                            desc = d,
+                            viewId = node.viewIdResourceName.orEmpty(),
+                            className = node.className?.toString().orEmpty().substringAfterLast('.'),
+                            bounds = Rect(rect),
+                            clickable = node.isClickable,
+                            editable = false,
+                            checked = false,
+                            sensitive = false,
+                            node = node
+                        )
+                    }
+                }
+            }
+        }
+        return null
+    }
+
+    /** Searches the IME window for an Enter / Return / Go / Done key node. */
+    fun findKeyboardEnterNode(): NodeSnapshot? {
+        val rect = Rect()
+        val enterRegex = Regex("""^(enter|return|go|done|newline|line\s*break)$""", RegexOption.IGNORE_CASE)
+        for (win in windows) {
+            if (win.type != AccessibilityWindowInfo.TYPE_INPUT_METHOD) continue
+            val root = win.root ?: continue
+            val queue = ArrayDeque<AccessibilityNodeInfo>()
+            queue.add(root)
+            var visited = 0
+            while (queue.isNotEmpty() && visited < 140) {
+                val node = queue.removeFirst()
+                visited++
+                for (i in 0 until node.childCount) node.getChild(i)?.let(queue::addLast)
+                if (!node.isVisibleToUser || !node.isEnabled) continue
+                val t = node.text?.toString().orEmpty().trim()
+                val d = node.contentDescription?.toString().orEmpty().trim()
+                if (enterRegex.matches(t) || enterRegex.matches(d)) {
+                    node.getBoundsInScreen(rect)
+                    if (rect.width() > 0 && rect.height() > 0) {
+                        return NodeSnapshot(
+                            index = -1,
+                            text = t,
+                            desc = d,
+                            viewId = node.viewIdResourceName.orEmpty(),
+                            className = node.className?.toString().orEmpty().substringAfterLast('.'),
+                            bounds = Rect(rect),
+                            clickable = node.isClickable,
+                            editable = false,
+                            checked = false,
+                            sensitive = false,
+                            node = node
+                        )
+                    }
+                }
+            }
+        }
+        return null
+    }
+
+    fun isKeyboardVisible(): Boolean =
+        windows.any { it.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD && it.root != null }
+
+    fun getTerminalAreaCenter(fallbackScreen: Rect): Pair<Int, Int> {
+        val root = activeAppRoot()
+        if (root != null) {
+            val rect = Rect()
+            root.getBoundsInScreen(rect)
+            if (rect.width() > 0 && rect.height() > 0) {
+                return rect.centerX() to (rect.top + (rect.height() * 0.35f).roundToInt())
+            }
+        }
+        return fallbackScreen.centerX() to (fallbackScreen.top + (fallbackScreen.height() * 0.35f).roundToInt())
     }
 }
 
