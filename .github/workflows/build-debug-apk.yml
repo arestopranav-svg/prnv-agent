@@ -1,0 +1,109 @@
+name: Build Debug APK
+
+on:
+  push:
+    branches:
+      - prnv
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: debug-apk-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-debug:
+    name: Assemble debug APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up JDK 21 (Temurin)
+        uses: actions/setup-java@v6
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Set up Android SDK command-line tools
+        uses: android-actions/setup-android@v4
+        with:
+          packages: 'platform-tools'
+          accept-android-sdk-licenses: 'true'
+          log-accepted-android-sdk-licenses: 'false'
+
+      - name: Install Android SDK Platform 37.0 and Build-Tools 37.0.0
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "Checking ANDROID_HOME=${ANDROID_HOME:-<unset>}"
+          set +o pipefail
+          yes | sdkmanager --licenses > /dev/null
+          set -o pipefail
+
+          if ! sdkmanager --install "platforms;android-37.0" "build-tools;37.0.0"; then
+            echo "::error::Failed to install platforms;android-37.0 or build-tools;37.0.0."
+            echo "Available Android 36/37 SDK packages on this runner:"
+            sdkmanager --list | grep -E "platforms;android-3[6-9]|build-tools;3[6-9]" || true
+            exit 1
+          fi
+
+      - name: Prepare debug signing keystore
+        shell: bash
+        env:
+          DEBUG_KEYSTORE_BASE64: ${{ secrets.DEBUG_KEYSTORE_BASE64 }}
+        run: |
+          set -euo pipefail
+          if [ -n "$DEBUG_KEYSTORE_BASE64" ]; then
+            printf '%s' "$DEBUG_KEYSTORE_BASE64" | tr -d '\r\n ' | base64 -d > debug.keystore
+            echo "Using stable debug.keystore from DEBUG_KEYSTORE_BASE64 secret."
+          else
+            echo "::warning::DEBUG_KEYSTORE_BASE64 secret is not set. Generating a temporary debug key for this run; updates will require uninstalling the previous debug build first."
+            keytool -genkeypair \
+              -keystore debug.keystore \
+              -storepass android \
+              -keypass android \
+              -alias androiddebugkey \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US" \
+              -noprompt
+          fi
+          test -s debug.keystore
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v6
+
+      - name: Build debug APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          chmod +x gradlew
+          ./gradlew assembleDebug --stacktrace
+
+      - name: Inspect built APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          apk="app/build/outputs/apk/debug/app-debug.apk"
+          test -s "$apk"
+          ls -lh "$apk"
+          sha256sum "$apk"
+
+      - name: Remove temporary debug keystore
+        if: always()
+        shell: bash
+        run: rm -f debug.keystore
+
+      - name: Upload debug APK artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: prnv-agent-debug-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
+          retention-days: 14
+          if-no-files-found: error
