@@ -39,17 +39,22 @@ internal class VoiceController(private val context: Context) {
     }.getOrDefault(false)
 
     fun startListening(languageTag: String, callback: Callback) {
+        VoiceDebugLog.event("sr_start_post", "lang=$languageTag")
         main.post {
             if (!VoiceStateMachine.acquireMic(VoiceStateMachine.MicOwner.COMMAND_RECOGNIZER)) {
+                VoiceDebugLog.setLastError("acquireMic=false (Microphone busy)")
+                VoiceDebugLog.event("sr_abort_mic_busy", "ttsActive=${VoiceStateMachine.isTtsActive()} guardRemainMs=${VoiceStateMachine.ttsGuardRemainingMs()}")
                 callback.onUnclearSpeech("Microphone busy")
                 return@post
             }
             if (!isAvailable()) {
                 VoiceStateMachine.releaseMic(VoiceStateMachine.MicOwner.COMMAND_RECOGNIZER)
+                VoiceDebugLog.setLastError("SpeechRecognizer.isRecognitionAvailable=false")
+                VoiceDebugLog.event("sr_unavailable")
                 callback.onFatalError("Speech recognition is not available on this phone.")
                 return@post
             }
-            destroyRecognizerInternal()
+            destroyRecognizerInternal("before_start")
             activeCallback = callback
             lastPartialText = ""
             listening = true
@@ -59,17 +64,24 @@ internal class VoiceController(private val context: Context) {
             } catch (e: RuntimeException) {
                 listening = false
                 VoiceStateMachine.releaseMic(VoiceStateMachine.MicOwner.COMMAND_RECOGNIZER)
+                VoiceDebugLog.setLastError("createSpeechRecognizer threw ${e.javaClass.simpleName}")
+                VoiceDebugLog.event("sr_create_err", e.javaClass.simpleName)
                 callback.onFatalError("Could not start speech recognizer.")
                 return@post
             }
             recognizer = rec
+            VoiceDebugLog.markListenStart()
+            VoiceDebugLog.event("sr_created", "lang=$languageTag preferOffline=true")
             rec.setRecognitionListener(object : RecognitionListener {
                 override fun onReadyForSpeech(params: Bundle?) {
                     retryBackoffMs = AgentConstants.SPEECH_RETRY_BACKOFF_MIN_MS
                     VoiceStateMachine.setRmsLevel(0.05f)
+                    VoiceDebugLog.event("sr_ready")
                 }
 
-                override fun onBeginningOfSpeech() = Unit
+                override fun onBeginningOfSpeech() {
+                    VoiceDebugLog.event("sr_begin_speech")
+                }
 
                 override fun onRmsChanged(rmsdB: Float) {
                     // Android typically emits ~-2 dB (quiet) to ~10+ dB (loud).
@@ -79,25 +91,37 @@ internal class VoiceController(private val context: Context) {
                 }
 
                 override fun onBufferReceived(buffer: ByteArray?) = Unit
-                override fun onEndOfSpeech() = Unit
+                override fun onEndOfSpeech() {
+                    VoiceDebugLog.event("sr_end_speech", "lastPartial=\"$lastPartialText\"")
+                }
 
                 override fun onError(error: Int) {
-                    if (!listening) return
+                    if (!listening) {
+                        VoiceDebugLog.event("sr_error_ignored_not_listening", "code=$error name=${errorCodeName(error)}")
+                        return
+                    }
                     val cb = activeCallback
                     listening = false
                     VoiceStateMachine.setRmsLevel(0f)
-                    destroyRecognizerInternal()
+                    destroyRecognizerInternal("onError_$error")
                     VoiceStateMachine.releaseMic(VoiceStateMachine.MicOwner.COMMAND_RECOGNIZER)
 
+                    val name = errorCodeName(error)
                     Log.i(AgentConstants.LOG_TAG, "sr_error code=$error")
+                    VoiceDebugLog.event("sr_error", "code=$error name=$name savedPartial=\"$lastPartialText\" savedPartialLen=${lastPartialText.length}")
                     when (error) {
-                        SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS ->
+                        SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> {
+                            VoiceDebugLog.setLastError("sr_error $name ($error): Microphone permission denied.")
                             cb?.onFatalError("Microphone permission denied.")
+                        }
                         SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED,
-                        SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE ->
+                        SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE -> {
+                            VoiceDebugLog.setLastError("sr_error $name ($error): Selected speech language is not available offline.")
                             cb?.onFatalError("Selected speech language is not available offline.")
+                        }
                         SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> {
                             retryBackoffMs = (retryBackoffMs * 2).coerceAtMost(AgentConstants.SPEECH_RETRY_BACKOFF_MAX_MS)
+                            VoiceDebugLog.setLastError("sr_error $name ($error): Speech recognizer busy")
                             cb?.onUnclearSpeech("Speech recognizer busy")
                         }
                         SpeechRecognizer.ERROR_NO_MATCH,
@@ -105,35 +129,53 @@ internal class VoiceController(private val context: Context) {
                             val partial = lastPartialText.trim()
                             lastPartialText = ""
                             if (partial.isNotEmpty()) {
+                                VoiceDebugLog.event("sr_error_salvaged_partial", "code=$error text=\"$partial\"")
+                                VoiceDebugLog.setFinal(partial)
                                 cb?.onFinalTranscript(partial, -1f)
                             } else {
+                                VoiceDebugLog.setLastError("sr_error $name ($error): No speech matched")
                                 cb?.onUnclearSpeech("No speech matched")
                             }
                         }
                         SpeechRecognizer.ERROR_NETWORK,
-                        SpeechRecognizer.ERROR_NETWORK_TIMEOUT ->
+                        SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> {
+                            VoiceDebugLog.setLastError("sr_error $name ($error): Network error during speech recognition")
                             cb?.onUnclearSpeech("Network error during speech recognition")
-                        else ->
+                        }
+                        else -> {
+                            VoiceDebugLog.setLastError("sr_error $name ($error): Speech error ($error)")
                             cb?.onUnclearSpeech("Speech error ($error)")
+                        }
                     }
                 }
 
                 override fun onResults(results: Bundle?) {
-                    if (!listening) return
+                    if (!listening) {
+                        VoiceDebugLog.event("sr_results_ignored_not_listening")
+                        return
+                    }
                     val cb = activeCallback
                     listening = false
                     VoiceStateMachine.setRmsLevel(0f)
-                    destroyRecognizerInternal()
+                    destroyRecognizerInternal("onResults")
                     VoiceStateMachine.releaseMic(VoiceStateMachine.MicOwner.COMMAND_RECOGNIZER)
 
                     val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION).orEmpty()
                     val scores = results?.getFloatArray(SpeechRecognizer.CONFIDENCE_SCORES)
-                    val (topText, topConfidence) = pickBestTranscript(matches, scores, lastPartialText)
+                    val fallbackPartial = lastPartialText
+                    val (topText, topConfidence) = pickBestTranscript(matches, scores, fallbackPartial)
                     lastPartialText = ""
 
+                    val scoresSummary = scores?.joinToString(",") { "%.2f".format(it) } ?: "null"
+                    VoiceDebugLog.event(
+                        "sr_results",
+                        "count=${matches.size} picked=\"$topText\" conf=$topConfidence scores=[$scoresSummary] fallbackPartial=\"$fallbackPartial\""
+                    )
                     if (topText.isEmpty()) {
+                        VoiceDebugLog.setLastError("sr_results: Empty transcript")
                         cb?.onUnclearSpeech("Empty transcript")
                     } else {
+                        VoiceDebugLog.setFinal(topText)
                         cb?.onFinalTranscript(topText, topConfidence)
                     }
                 }
@@ -147,6 +189,9 @@ internal class VoiceController(private val context: Context) {
                         .orEmpty()
                     if (partial.isNotEmpty()) {
                         lastPartialText = partial
+                        VoiceDebugLog.markFirstPartial()
+                        VoiceDebugLog.setPartial(partial)
+                        VoiceDebugLog.event("sr_partial", "text=\"$partial\" len=${partial.length}")
                         activeCallback?.onPartialTranscript(partial)
                     }
                 }
@@ -172,10 +217,13 @@ internal class VoiceController(private val context: Context) {
             }
             try {
                 rec.startListening(intent)
+                VoiceDebugLog.event("sr_listening_started")
             } catch (e: RuntimeException) {
                 listening = false
-                destroyRecognizerInternal()
+                destroyRecognizerInternal("startListening_throw")
                 VoiceStateMachine.releaseMic(VoiceStateMachine.MicOwner.COMMAND_RECOGNIZER)
+                VoiceDebugLog.setLastError("startListening threw ${e.javaClass.simpleName}")
+                VoiceDebugLog.event("sr_start_throw", e.javaClass.simpleName)
                 callback.onUnclearSpeech("Could not start listening")
             }
         }
@@ -185,25 +233,46 @@ internal class VoiceController(private val context: Context) {
 
     fun stopListening() {
         main.post {
+            val wasListening = listening
             listening = false
             activeCallback = null
             lastPartialText = ""
             VoiceStateMachine.setRmsLevel(0f)
-            destroyRecognizerInternal()
+            destroyRecognizerInternal("stopListening")
             VoiceStateMachine.releaseMic(VoiceStateMachine.MicOwner.COMMAND_RECOGNIZER)
+            if (wasListening) VoiceDebugLog.event("sr_stop_listening")
         }
     }
 
-    private fun destroyRecognizerInternal() {
+    private fun destroyRecognizerInternal(caller: String = "unspecified") {
         val old = recognizer
         recognizer = null
         if (old != null) {
-            runCatching { old.cancel() }
-            runCatching { old.destroy() }
+            val cancelOk = runCatching { old.cancel() }.isSuccess
+            val destroyOk = runCatching { old.destroy() }.isSuccess
+            VoiceDebugLog.event("sr_destroyed", "caller=$caller cancelOk=$cancelOk destroyOk=$destroyOk")
         }
     }
 
     companion object {
+        fun errorCodeName(code: Int): String = when (code) {
+            SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> "ERROR_NETWORK_TIMEOUT"
+            SpeechRecognizer.ERROR_NETWORK -> "ERROR_NETWORK"
+            SpeechRecognizer.ERROR_AUDIO -> "ERROR_AUDIO"
+            SpeechRecognizer.ERROR_SERVER -> "ERROR_SERVER"
+            SpeechRecognizer.ERROR_CLIENT -> "ERROR_CLIENT"
+            SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "ERROR_SPEECH_TIMEOUT"
+            SpeechRecognizer.ERROR_NO_MATCH -> "ERROR_NO_MATCH"
+            SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> "ERROR_RECOGNIZER_BUSY"
+            SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "ERROR_INSUFFICIENT_PERMISSIONS"
+            SpeechRecognizer.ERROR_TOO_MANY_REQUESTS -> "ERROR_TOO_MANY_REQUESTS"
+            SpeechRecognizer.ERROR_SERVER_DISCONNECTED -> "ERROR_SERVER_DISCONNECTED"
+            SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED -> "ERROR_LANGUAGE_NOT_SUPPORTED"
+            SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE -> "ERROR_LANGUAGE_UNAVAILABLE"
+            SpeechRecognizer.ERROR_CANNOT_CHECK_SUPPORT -> "ERROR_CANNOT_CHECK_SUPPORT"
+            else -> "ERROR_UNKNOWN_$code"
+        }
+
         private val fillers = setOf("anisha", "please", "karo", "kar", "now", "hey", "ok", "okay")
         private val stopTokens = setOf("stop", "ruk", "ruko", "bas")
         private val sleepTokens = setOf("sleep")

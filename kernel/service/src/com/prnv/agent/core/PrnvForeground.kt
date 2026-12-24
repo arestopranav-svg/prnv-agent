@@ -202,7 +202,21 @@ class PrnvForeground : Service() {
         isVoiceSession = startVoice
         voiceController = VoiceController(this)
         speaker = AgentSpeaker(this)
+        if (wakeTriggered) {
+            VoiceDebugLog.startSession("WAKE", forceNew = false)
+        } else {
+            VoiceDebugLog.startSession("MANUAL", forceNew = true)
+        }
+        val wakeServiceWasActive = WakeWordService.active != null
+        VoiceDebugLog.event(
+            "fg_start",
+            "fromWake=$wakeTriggered startVoice=$startVoice wakeSvcActive=$wakeServiceWasActive ttsActive=${VoiceStateMachine.isTtsActive()} guardRemainMs=${VoiceStateMachine.ttsGuardRemainingMs()} micOwner=${VoiceStateMachine.currentMicOwner()} apiKeySet=${config.apiKey.isNotEmpty()} netOk=${hasNetwork()}"
+        )
         WakeWordService.pauseIfRunning(this)
+        VoiceDebugLog.event(
+            "fg_after_wake_pause",
+            "micOwner=${VoiceStateMachine.currentMicOwner()} ttsActive=${VoiceStateMachine.isTtsActive()} guardRemainMs=${VoiceStateMachine.ttsGuardRemainingMs()}"
+        )
         VoiceStateMachine.startSession()
         VoiceStateMachine.setContinueFromCurrentScreen(startVoice)
 
@@ -309,6 +323,8 @@ class PrnvForeground : Service() {
         sessionJob = serviceScope.launch {
             if (!voiceController.isAvailable()) {
                 val msg = getString(R.string.voice_not_available)
+                VoiceDebugLog.setLastError(msg)
+                VoiceDebugLog.event("listen_unavailable", msg)
                 speakIfAllowed(msg)
                 end(msg, showToast = true)
                 return@launch
@@ -316,21 +332,33 @@ class PrnvForeground : Service() {
             VoiceStateMachine.transitionTo(VoiceStateMachine.State.LISTENING_COMMAND)
             VoiceStateMachine.clearTranscript()
             updateStatus("Listening…")
+            VoiceDebugLog.event(
+                "listen_begin",
+                "timeoutMs=$timeoutMs wakeTriggered=$wakeTriggered micOwner=${VoiceStateMachine.currentMicOwner()} ttsActive=${VoiceStateMachine.isTtsActive()} guardRemainMs=${VoiceStateMachine.ttsGuardRemainingMs()}"
+            )
 
             val result = listenOnce(timeoutMs)
-            if (!isActive || ending || active !== this@PrnvForeground) return@launch
+            if (!isActive || ending || active !== this@PrnvForeground) {
+                VoiceDebugLog.event("listen_aborted_inactive", "isActive=$isActive ending=$ending")
+                return@launch
+            }
 
             when (result) {
                 is ListenResult.Spoken -> {
                     unclearFailures = 0
                     val stopWord = VoiceController.classifyStopWord(result.text)
+                    VoiceDebugLog.event("listen_result", "kind=Spoken conf=${result.confidence} raw=\"${result.text}\" stopWord=$stopWord")
                     if (stopWord == VoiceController.StopWord.SLEEP || stopWord == VoiceController.StopWord.STOP) {
+                        VoiceDebugLog.setParserResult("stop_word:$stopWord")
                         end(getString(R.string.status_stopped), silent = wakeTriggered && result.text.isBlank())
                         return@launch
                     }
                     val cleaned = VoiceController.stripLeadingWakeWord(result.text)
+                    VoiceDebugLog.event("strip_wake", "raw=\"${result.text}\" cleaned=\"$cleaned\" isBlank=${cleaned.isBlank()}")
                     if (cleaned.isBlank()) {
-                        handleUnclearAndRetry()
+                        VoiceDebugLog.setParserResult("strip_wake->BLANK (from \"${result.text}\")")
+                        VoiceDebugLog.setLastError("stripLeadingWakeWord returned blank")
+                        handleUnclearAndRetry("stripLeadingWakeWord_blank")
                         return@launch
                     }
                     VoiceStateMachine.setLiveTranscript(cleaned)
@@ -338,6 +366,7 @@ class PrnvForeground : Service() {
                     startCommandTask(cleaned, continueFromCurrent = VoiceStateMachine.shouldContinueFromCurrentScreen())
                 }
                 is ListenResult.Timeout -> {
+                    VoiceDebugLog.event("listen_result", "kind=Timeout timeoutMs=$timeoutMs wakeTriggered=$wakeTriggered")
                     if (wakeTriggered) {
                         // Silent return to wake word listening after 5 s of silence following "Yes boss".
                         end(reason = null, showToast = false, bringAppForward = false, keepReport = true)
@@ -345,8 +374,14 @@ class PrnvForeground : Service() {
                         end("Session ended (idle).", bringAppForward = false, keepReport = true)
                     }
                 }
-                is ListenResult.Unclear -> handleUnclearAndRetry()
+                is ListenResult.Unclear -> {
+                    VoiceDebugLog.event("listen_result", "kind=Unclear reason=\"${result.reason}\"")
+                    VoiceDebugLog.setLastError("Unclear: ${result.reason}")
+                    handleUnclearAndRetry(result.reason)
+                }
                 is ListenResult.Fatal -> {
+                    VoiceDebugLog.event("listen_result", "kind=Fatal reason=\"${result.reason}\"")
+                    VoiceDebugLog.setLastError("Fatal: ${result.reason}")
                     speakIfAllowed(result.reason)
                     end(result.reason, showToast = true)
                 }
@@ -354,8 +389,13 @@ class PrnvForeground : Service() {
         }
     }
 
-    private suspend fun handleUnclearAndRetry() {
+    private suspend fun handleUnclearAndRetry(cause: String = "unspecified") {
         unclearFailures++
+        VoiceDebugLog.event(
+            "unclear_retry",
+            "cause=\"$cause\" attempt=$unclearFailures/${AgentConstants.MAX_UNCLEAR_SPEECH_FAILURES} wakeTriggered=$wakeTriggered backoffMs=${voiceController.currentBackoffMs()}"
+        )
+        VoiceDebugLog.setActionResult("did_not_understand (cause=$cause)")
         if (unclearFailures >= AgentConstants.MAX_UNCLEAR_SPEECH_FAILURES) {
             val msg = "Ended voice session after ${AgentConstants.MAX_UNCLEAR_SPEECH_FAILURES} unclear attempts."
             updateStatus(msg, dotColor = 0xffffb74d.toInt())
@@ -597,15 +637,20 @@ class PrnvForeground : Service() {
                 is AppLauncherCache.FastCommand.Wait -> {
                     val sec = fast.seconds
                     Log.i(AgentConstants.LOG_TAG, "fast_path=wait sec=$sec")
+                    VoiceDebugLog.setParserResult("fast_path=wait(${sec}s)")
+                    VoiceDebugLog.event("fast_path", "kind=wait sec=$sec")
                     GeminiGate.countdownDelay(sec * 1_000L) { secLeft ->
                         updateStatus("Waiting ${secLeft}s", dotColor = 0xffffb74d.toInt())
                     }
                     addPlainStep(plainSteps, "Waited ${sec}s")
+                    VoiceDebugLog.setActionResult("ok:wait(${sec}s)")
                     completeTask(currentCommand, buildLocalReport("Waited ${sec} seconds.", findings, plainSteps, problems), "Waited ${sec}s")
                     return
                 }
                 is AppLauncherCache.FastCommand.OpenApp -> {
                     Log.i(AgentConstants.LOG_TAG, "fast_path=open_app")
+                    VoiceDebugLog.setParserResult("fast_path=open_app(${fast.target})")
+                    VoiceDebugLog.event("fast_path", "kind=open_app target=\"${fast.target}\"")
                     if (!continueFromCurrent && ax.rootInActiveWindow?.packageName?.toString() == AgentConstants.OWN_PACKAGE) {
                         ax.performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME)
                         waitForPackageLeave(AgentConstants.OWN_PACKAGE, AgentConstants.TAP_TREE_POLL_MAX_MS)
@@ -614,6 +659,8 @@ class PrnvForeground : Service() {
                     val openResult = openApp(fast.target, g)
                     val entry = appCache.resolve(fast.target)
                     val appName = entry?.label ?: fast.target
+                    VoiceDebugLog.setActionResult("open_app($appName)->$openResult")
+                    VoiceDebugLog.event("open_app_result", "target=\"$appName\" result=$openResult")
                     if (openResult.startsWith("ok")) {
                         addPlainStep(plainSteps, "Opened $appName")
                         addFinding(findings, "$appName is now open.")
@@ -625,7 +672,10 @@ class PrnvForeground : Service() {
                     }
                     return
                 }
-                null -> Unit
+                null -> {
+                    VoiceDebugLog.setParserResult("fast_path=null -> gemini_fallback")
+                    VoiceDebugLog.event("fast_path", "kind=null cmd=\"$currentCommand\"")
+                }
             }
 
             // Leave PRNV Agent ONLY when starting fresh (never on follow-up live session commands).
@@ -1507,6 +1557,7 @@ class PrnvForeground : Service() {
             VoiceStateMachine.transitionTo(VoiceStateMachine.State.IDLE)
         }
         Log.i(AgentConstants.LOG_TAG, "session_end")
+        VoiceDebugLog.event("session_end", "reason=\"${reason.orEmpty()}\" silent=$silent keepReport=$keepReport")
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
     }

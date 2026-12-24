@@ -5,6 +5,8 @@ import android.animation.ValueAnimator
 import android.app.AlertDialog
 import android.app.StatusBarManager
 import android.content.ActivityNotFoundException
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.ComponentName
 import android.content.ContentResolver
 import android.content.Intent
@@ -41,6 +43,7 @@ import com.prnv.agent.core.AgentSpeaker
 import com.prnv.agent.core.OnDeviceWakeWordEngine
 import com.prnv.agent.core.PrnvForeground
 import com.prnv.agent.core.PrnvWindows
+import com.prnv.agent.core.VoiceDebugLog
 import com.prnv.agent.core.VoiceStateMachine
 import com.prnv.agent.core.WakeWordService
 import kotlinx.coroutines.CoroutineScope
@@ -83,6 +86,7 @@ class MainActivity : ComponentActivity() {
     private var pendingMicAction: MicAction? = null
     private val uiScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var voiceUiJob: Job? = null
+    private var debugUiJob: Job? = null
     private val speaker by lazy { AgentSpeaker(this) }
 
     private enum class MicAction { START_VOICE_SESSION, ENABLE_WAKE_WORD }
@@ -202,6 +206,11 @@ class MainActivity : ComponentActivity() {
                 },
                 onPickTtsVoice = ::showTtsVoicePicker,
                 onTestTts = ::testTtsVoice,
+                onCopyLog = ::copyDebugLog,
+                onClearLog = {
+                    VoiceDebugLog.clear()
+                    refresh()
+                },
                 options = ::options
             ).apply {
                 setInitialValues(config.lastCommand, config.apiKey, config.model)
@@ -320,6 +329,7 @@ class MainActivity : ComponentActivity() {
                     message = status,
                     finalReport = finalReport,
                     voiceSnap = VoiceStateMachine.ui.value,
+                    debugSnap = VoiceDebugLog.snapshot.value,
                     config = config,
                     addWidget = if (offerWidget) ::addWidget else null
                 )
@@ -537,6 +547,14 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun copyDebugLog() {
+        val logText = VoiceDebugLog.buildCopyableLog(packageName)
+        val lineCount = VoiceDebugLog.snapshot.value.totalLines
+        val clipboard = getSystemService(ClipboardManager::class.java)
+        clipboard?.setPrimaryClip(ClipData.newPlainText("prnv_voice_log", logText))
+        Toast.makeText(this, getString(R.string.debug_log_copied, lineCount), Toast.LENGTH_SHORT).show()
+    }
+
     private fun showError(text: String) {
         message = text
         Toast.makeText(this, text, Toast.LENGTH_LONG).show()
@@ -672,6 +690,10 @@ class MainActivity : ComponentActivity() {
         voiceUiJob = uiScope.launch {
             VoiceStateMachine.ui.collect { refresh() }
         }
+        debugUiJob?.cancel()
+        debugUiJob = uiScope.launch {
+            VoiceDebugLog.snapshot.collect { refresh() }
+        }
         if (intent?.getBooleanExtra(EXTRA_START_WAKE_PROMPT, false) == true) {
             intent.removeExtra(EXTRA_START_WAKE_PROMPT)
             if (config.wakeWordEnabled && WakeWordService.active == null) {
@@ -692,6 +714,8 @@ class MainActivity : ComponentActivity() {
     override fun onPause() {
         voiceUiJob?.cancel()
         voiceUiJob = null
+        debugUiJob?.cancel()
+        debugUiJob = null
         main.removeCallbacks(reconnectTimeout)
         popup?.dismiss()
         offerWidget = false

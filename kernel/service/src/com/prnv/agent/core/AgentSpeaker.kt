@@ -137,10 +137,13 @@ internal class AgentSpeaker(private val context: Context) {
         VoiceStateMachine.setTtsActive(true)
         requestDuckFocus()
 
+        VoiceDebugLog.markTtsStart()
+        VoiceDebugLog.event("tts_speak_start", "len=${clean.length} restore=$restoreState")
         var spoke = false
         try {
             spoke = suspendCancellableCoroutine<Boolean> { cont ->
                 ensureInitialized { ok ->
+                    VoiceDebugLog.event("tts_ready", "ok=$ok contActive=${cont.isActive}")
                     if (!cont.isActive) return@ensureInitialized
                     val engine = tts
                     if (!ok || engine == null) {
@@ -154,12 +157,14 @@ internal class AgentSpeaker(private val context: Context) {
                     engine.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                         override fun onStart(id: String?) {
                             if (id == utteranceId && activeUtteranceId == utteranceId) {
+                                VoiceDebugLog.event("tts_on_start")
                                 VoiceStateMachine.transitionTo(VoiceStateMachine.State.SPEAKING)
                             }
                         }
 
                         override fun onDone(id: String?) {
                             if (id == utteranceId && cont.isActive) {
+                                VoiceDebugLog.event("tts_on_done")
                                 activeCompletion = null
                                 cont.resume(true)
                             }
@@ -168,6 +173,7 @@ internal class AgentSpeaker(private val context: Context) {
                         @Deprecated("Deprecated in Java")
                         override fun onError(id: String?) {
                             if (id == utteranceId && cont.isActive) {
+                                VoiceDebugLog.event("tts_on_error", "code=legacy")
                                 activeCompletion = null
                                 cont.resume(false)
                             }
@@ -175,6 +181,7 @@ internal class AgentSpeaker(private val context: Context) {
 
                         override fun onError(id: String?, errorCode: Int) {
                             if (id == utteranceId && cont.isActive) {
+                                VoiceDebugLog.event("tts_on_error", "code=$errorCode")
                                 activeCompletion = null
                                 cont.resume(false)
                             }
@@ -190,6 +197,7 @@ internal class AgentSpeaker(private val context: Context) {
                         engine.speak(clean, TextToSpeech.QUEUE_FLUSH, null, utteranceId)
                     }.getOrDefault(TextToSpeech.ERROR)
                     if (queued != TextToSpeech.SUCCESS && cont.isActive) {
+                        VoiceDebugLog.event("tts_queue_fail", "result=$queued")
                         activeCompletion = null
                         cont.resume(false)
                     }
@@ -205,15 +213,24 @@ internal class AgentSpeaker(private val context: Context) {
                     VoiceStateMachine.markSpeechFinished()
                 }
                 VoiceStateMachine.restoreFromSpeaking(restoreState)
+                VoiceDebugLog.event(
+                    "tts_finally",
+                    "spoke=$spoke ttsActive=${VoiceStateMachine.isTtsActive()} guardUntilMs=${VoiceStateMachine.currentGuardUntilMs()} guardRemainMs=${VoiceStateMachine.ttsGuardRemainingMs()}"
+                )
             }
         }
         if (spoke) {
             delay(AgentConstants.TTS_POST_SPEECH_GUARD_MS)
+            VoiceDebugLog.markTtsDone()
+            VoiceDebugLog.event("tts_guard_delay_done", "guardRemainMs=${VoiceStateMachine.ttsGuardRemainingMs()}")
+        } else {
+            VoiceDebugLog.markTtsDone()
         }
         return spoke
     }
 
     fun stopImmediately() {
+        VoiceDebugLog.event("tts_stop_immediately", "hadCompletion=${activeCompletion != null}")
         val cb = activeCompletion
         activeCompletion = null
         activeUtteranceId = null

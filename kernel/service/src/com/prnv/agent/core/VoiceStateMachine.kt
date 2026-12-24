@@ -82,6 +82,16 @@ internal object VoiceStateMachine {
 
     fun currentState(): State = synchronized(lock) { state }
 
+    fun currentMicOwner(): MicOwner = synchronized(lock) { micOwner }
+
+    fun isTtsActive(): Boolean = synchronized(lock) { ttsActive }
+
+    fun currentGuardUntilMs(): Long = synchronized(lock) { ttsGuardUntilMs }
+
+    fun ttsGuardRemainingMs(nowMs: Long = System.currentTimeMillis()): Long = synchronized(lock) {
+        (ttsGuardUntilMs - nowMs).coerceAtLeast(0L)
+    }
+
     fun isSessionActive(): Boolean = synchronized(lock) { sessionActive }
 
     fun shouldContinueFromCurrentScreen(): Boolean = synchronized(lock) { continueFromCurrentScreen }
@@ -133,38 +143,52 @@ internal object VoiceStateMachine {
     }
 
     /** Transitions state through one central guard; ignores invalid no-op transitions safely. */
-    fun transitionTo(next: State): Boolean = synchronized(lock) {
-        if (state == next) return@synchronized true
-        val allowed = when (state) {
-            State.IDLE -> next in setOf(
-                State.WAKE_LISTENING, State.LISTENING_COMMAND, State.TASK_RUNNING, State.SPEAKING
-            )
-            State.WAKE_LISTENING -> next in setOf(
-                State.IDLE, State.LISTENING_COMMAND, State.TASK_RUNNING, State.SPEAKING
-            )
-            State.LISTENING_COMMAND -> next in setOf(
-                State.IDLE, State.WAKE_LISTENING, State.TASK_RUNNING, State.ASKING, State.CONFIRMING, State.SPEAKING
-            )
-            State.TASK_RUNNING -> next in setOf(
-                State.IDLE, State.WAKE_LISTENING, State.LISTENING_COMMAND, State.ASKING, State.CONFIRMING, State.SPEAKING
-            )
-            State.ASKING -> next in setOf(
-                State.IDLE, State.WAKE_LISTENING, State.LISTENING_COMMAND, State.TASK_RUNNING, State.SPEAKING
-            )
-            State.CONFIRMING -> next in setOf(
-                State.IDLE, State.WAKE_LISTENING, State.LISTENING_COMMAND, State.TASK_RUNNING, State.SPEAKING
-            )
-            State.SPEAKING -> next in setOf(
-                State.IDLE, State.WAKE_LISTENING, State.LISTENING_COMMAND, State.TASK_RUNNING, State.ASKING, State.CONFIRMING
-            )
+    fun transitionTo(next: State): Boolean {
+        var prevName = ""
+        var changed = false
+        var allowed = true
+        var micName = ""
+        synchronized(lock) {
+            prevName = state.name
+            micName = micOwner.name
+            if (state == next) return true
+            allowed = when (state) {
+                State.IDLE -> next in setOf(
+                    State.WAKE_LISTENING, State.LISTENING_COMMAND, State.TASK_RUNNING, State.SPEAKING
+                )
+                State.WAKE_LISTENING -> next in setOf(
+                    State.IDLE, State.LISTENING_COMMAND, State.TASK_RUNNING, State.SPEAKING
+                )
+                State.LISTENING_COMMAND -> next in setOf(
+                    State.IDLE, State.WAKE_LISTENING, State.TASK_RUNNING, State.ASKING, State.CONFIRMING, State.SPEAKING
+                )
+                State.TASK_RUNNING -> next in setOf(
+                    State.IDLE, State.WAKE_LISTENING, State.LISTENING_COMMAND, State.ASKING, State.CONFIRMING, State.SPEAKING
+                )
+                State.ASKING -> next in setOf(
+                    State.IDLE, State.WAKE_LISTENING, State.LISTENING_COMMAND, State.TASK_RUNNING, State.SPEAKING
+                )
+                State.CONFIRMING -> next in setOf(
+                    State.IDLE, State.WAKE_LISTENING, State.LISTENING_COMMAND, State.TASK_RUNNING, State.SPEAKING
+                )
+                State.SPEAKING -> next in setOf(
+                    State.IDLE, State.WAKE_LISTENING, State.LISTENING_COMMAND, State.TASK_RUNNING, State.ASKING, State.CONFIRMING
+                )
+            }
+            if (!allowed) return@synchronized
+            state = next
+            changed = true
+            if (next != State.LISTENING_COMMAND && next != State.TASK_RUNNING && next != State.ASKING && next != State.CONFIRMING) {
+                mutableUi.value = mutableUi.value.copy(rmsLevel = 0f)
+            }
+            publishLocked()
         }
-        if (!allowed) return@synchronized false
-        state = next
-        if (next != State.LISTENING_COMMAND && next != State.TASK_RUNNING && next != State.ASKING && next != State.CONFIRMING) {
-            mutableUi.value = mutableUi.value.copy(rmsLevel = 0f)
+        if (changed) {
+            VoiceDebugLog.event("state", "$prevName->$next", stateOverride = next.name, micOverride = micName)
+        } else if (!allowed) {
+            VoiceDebugLog.event("state_denied", "$prevName->$next", stateOverride = prevName, micOverride = micName)
         }
-        publishLocked()
-        true
+        return allowed
     }
 
     fun setInPhoneCall(active: Boolean) {
@@ -174,26 +198,39 @@ internal object VoiceStateMachine {
     fun isInPhoneCall(): Boolean = synchronized(lock) { inPhoneCall }
 
     fun markSpeechFinished(nowMs: Long = System.currentTimeMillis()) {
+        val untilMs: Long
         synchronized(lock) {
             ttsGuardUntilMs = nowMs + AgentConstants.TTS_POST_SPEECH_GUARD_MS
+            untilMs = ttsGuardUntilMs
         }
+        VoiceDebugLog.event("tts_guard_set", "guardUntilMs=$untilMs durMs=${AgentConstants.TTS_POST_SPEECH_GUARD_MS}")
     }
 
     fun setTtsActive(active: Boolean) {
         synchronized(lock) { ttsActive = active }
+        VoiceDebugLog.event("tts_active", "active=$active")
     }
 
     fun restoreFromSpeaking(fallback: State) {
+        var didRestore = false
+        var safeName = ""
+        var micName = ""
         synchronized(lock) {
             if (state != State.SPEAKING) return@synchronized
             val safeTarget = if (fallback == State.SPEAKING) State.IDLE else fallback
             state = safeTarget
+            safeName = safeTarget.name
+            micName = micOwner.name
+            didRestore = true
             if (safeTarget != State.LISTENING_COMMAND && safeTarget != State.TASK_RUNNING &&
                 safeTarget != State.ASKING && safeTarget != State.CONFIRMING
             ) {
                 mutableUi.value = mutableUi.value.copy(rmsLevel = 0f)
             }
             publishLocked()
+        }
+        if (didRestore) {
+            VoiceDebugLog.event("state_restore", "SPEAKING->$safeName", stateOverride = safeName, micOverride = micName)
         }
     }
 
@@ -202,25 +239,93 @@ internal object VoiceStateMachine {
     }
 
     /** Single-owner microphone arbitration. Command recognizer always beats wake word. */
-    fun acquireMic(requester: MicOwner, nowMs: Long = System.currentTimeMillis()): Boolean = synchronized(lock) {
-        if (requester == MicOwner.NONE) return@synchronized false
-        if (inPhoneCall || ttsActive || state == State.SPEAKING || nowMs < ttsGuardUntilMs) return@synchronized false
-        if (requester == MicOwner.WAKE_WORD) {
-            if (micOwner == MicOwner.COMMAND_RECOGNIZER) return@synchronized false
-            if (state in setOf(State.LISTENING_COMMAND, State.TASK_RUNNING, State.ASKING, State.CONFIRMING)) {
-                return@synchronized false
+    fun acquireMic(requester: MicOwner, nowMs: Long = System.currentTimeMillis()): Boolean {
+        val granted: Boolean
+        val denyReason: String
+        val prevOwner: String
+        val curState: String
+        val curCall: Boolean
+        val curTts: Boolean
+        val guardRemainMs: Long
+        val guardUntil: Long
+        val finalOwner: String
+        synchronized(lock) {
+            prevOwner = micOwner.name
+            curState = state.name
+            curCall = inPhoneCall
+            curTts = ttsActive
+            guardUntil = ttsGuardUntilMs
+            guardRemainMs = (ttsGuardUntilMs - nowMs).coerceAtLeast(0L)
+            when {
+                requester == MicOwner.NONE -> {
+                    granted = false
+                    denyReason = "requester_none"
+                }
+                inPhoneCall -> {
+                    granted = false
+                    denyReason = "in_phone_call"
+                }
+                ttsActive -> {
+                    granted = false
+                    denyReason = "tts_active"
+                }
+                state == State.SPEAKING -> {
+                    granted = false
+                    denyReason = "state_speaking"
+                }
+                nowMs < ttsGuardUntilMs -> {
+                    granted = false
+                    denyReason = "tts_guard_${guardRemainMs}ms"
+                }
+                requester == MicOwner.WAKE_WORD && micOwner == MicOwner.COMMAND_RECOGNIZER -> {
+                    granted = false
+                    denyReason = "cmd_holds_mic"
+                }
+                requester == MicOwner.WAKE_WORD && state in setOf(
+                    State.LISTENING_COMMAND, State.TASK_RUNNING, State.ASKING, State.CONFIRMING
+                ) -> {
+                    granted = false
+                    denyReason = "state_$curState"
+                }
+                else -> {
+                    micOwner = requester
+                    granted = true
+                    denyReason = "none"
+                }
             }
-            micOwner = MicOwner.WAKE_WORD
-            return@synchronized true
+            finalOwner = micOwner.name
         }
-        // COMMAND_RECOGNIZER has priority over WAKE_WORD.
-        micOwner = MicOwner.COMMAND_RECOGNIZER
-        true
+        // Always log COMMAND_RECOGNIZER attempts and any WAKE_WORD denial (avoid spamming steady WAKE_WORD acquires).
+        if (requester == MicOwner.COMMAND_RECOGNIZER || !granted) {
+            VoiceDebugLog.event(
+                "mic_acquire",
+                "req=$requester granted=$granted reason=$denyReason prev=$prevOwner curState=$curState inCall=$curCall ttsActive=$curTts guardRemainMs=$guardRemainMs guardUntilMs=$guardUntil",
+                stateOverride = curState,
+                micOverride = finalOwner
+            )
+        }
+        return granted
     }
 
     fun releaseMic(owner: MicOwner) {
+        val released: Boolean
+        val prevOwner: String
+        val finalOwner: String
+        val curState: String
         synchronized(lock) {
-            if (micOwner == owner) micOwner = MicOwner.NONE
+            prevOwner = micOwner.name
+            curState = state.name
+            released = micOwner == owner
+            if (released) micOwner = MicOwner.NONE
+            finalOwner = micOwner.name
+        }
+        if (released || owner == MicOwner.COMMAND_RECOGNIZER) {
+            VoiceDebugLog.event(
+                "mic_release",
+                "owner=$owner released=$released prev=$prevOwner",
+                stateOverride = curState,
+                micOverride = finalOwner
+            )
         }
     }
 

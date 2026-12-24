@@ -201,21 +201,27 @@ class WakeWordService : Service() {
                 VoiceStateMachine.State.SPEAKING
             )
         ) {
+            VoiceDebugLog.event("wake_ignored_busy", "state=$currentState")
             return
         }
+        VoiceDebugLog.startSession("WAKE", forceNew = true)
         val power = getSystemService(PowerManager::class.java)
         val keyguard = getSystemService(KeyguardManager::class.java)
         val screenOff = power != null && !power.isInteractive
         val locked = keyguard?.isKeyguardLocked == true
+        VoiceDebugLog.event("wake_handoff", "screenOff=$screenOff locked=$locked listenScreenOff=${config.listenScreenOff} micOwner=${VoiceStateMachine.currentMicOwner()}")
 
         if (screenOff && !config.listenScreenOff) {
+            VoiceDebugLog.event("wake_skip_screen_off")
             engine?.resume()
             return
         }
 
         engine?.pause()
+        VoiceDebugLog.event("wake_after_engine_pause", "micOwner=${VoiceStateMachine.currentMicOwner()}")
         scope.launch {
             if (locked) {
+                VoiceDebugLog.event("wake_locked_prompt")
                 VoiceStateMachine.setWakeStatus(getString(R.string.unlock_phone_prompt))
                 speaker?.speakAndWait(getString(R.string.unlock_phone_prompt), config.ttsVoiceName)
                 resumeListeningIfEnabled()
@@ -225,15 +231,19 @@ class WakeWordService : Service() {
                 brieflyWakeScreen()
             }
             // Say "Yes boss" before opening the live command microphone.
-            speaker?.speakAndWait(getString(R.string.yes_boss), config.ttsVoiceName)
+            val spoke = speaker?.speakAndWait(getString(R.string.yes_boss), config.ttsVoiceName) ?: false
+            VoiceDebugLog.event("wake_yes_boss_done", "spoke=$spoke ttsActive=${VoiceStateMachine.isTtsActive()} guardRemainMs=${VoiceStateMachine.ttsGuardRemainingMs()}")
 
             val launchIntent = Intent(this@WakeWordService, PrnvForeground::class.java)
                 .putExtra(PrnvForeground.EXTRA_START_VOICE, true)
                 .putExtra(PrnvForeground.EXTRA_FROM_WAKE, true)
             try {
                 startForegroundService(launchIntent)
+                VoiceDebugLog.event("wake_fg_launch_ok")
             } catch (e: RuntimeException) {
                 Log.w(AgentConstants.LOG_TAG, "wake_launch_agent_failed: ${e.javaClass.simpleName}")
+                VoiceDebugLog.event("wake_fg_launch_err", e.javaClass.simpleName)
+                VoiceDebugLog.setLastError("wake_launch_agent_failed: ${e.javaClass.simpleName}")
                 notifyError("Could not start Anisha from wake word. Open PRNV Agent.")
                 resumeListeningIfEnabled()
             }

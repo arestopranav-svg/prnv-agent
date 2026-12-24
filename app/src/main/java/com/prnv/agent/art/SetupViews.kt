@@ -41,6 +41,7 @@ import com.prnv.agent.art.glass.GlassConfig
 import com.prnv.agent.art.glass.GlassDrawables
 import com.prnv.agent.art.glass.GlassPillButton
 import com.prnv.agent.core.VoiceBarsView
+import com.prnv.agent.core.VoiceDebugLog
 import com.prnv.agent.core.VoiceStateMachine
 import kotlin.math.roundToInt
 
@@ -497,6 +498,8 @@ internal class HomeView(
     private val onSensitivitySelected: (String) -> Unit,
     private val onPickTtsVoice: () -> Unit,
     private val onTestTts: () -> Unit,
+    private val onCopyLog: () -> Unit,
+    private val onClearLog: () -> Unit,
     options: (View) -> Unit
 ) : LinearLayout(context) {
     private var suppressWatchers = false
@@ -728,6 +731,22 @@ internal class HomeView(
         textSize = 12f
         setTextColor(GlassConfig.TEXT_SECONDARY)
     }
+    private val debugFieldsView = TextView(context).apply {
+        textSize = 11f
+        typeface = Typeface.MONOSPACE
+        setTextColor(GlassConfig.TEXT_PRIMARY)
+        setTextIsSelectable(true)
+        setLineSpacing(context.dp(2).toFloat(), 1f)
+    }
+    private val debugLogView = TextView(context).apply {
+        textSize = 10f
+        typeface = Typeface.MONOSPACE
+        setTextColor(GlassConfig.TEXT_SECONDARY)
+        setTextIsSelectable(true)
+        setLineSpacing(context.dp(1).toFloat(), 1f)
+    }
+    private val copyLogBtn = chipButton(context.getString(R.string.debug_copy_log)) { onCopyLog() }
+    private val clearLogBtn = chipButton(context.getString(R.string.debug_clear_log)) { onClearLog() }
 
     private fun chipButton(label: String, onTap: () -> Unit): GlassPillButton =
         GlassPillButton(
@@ -1015,6 +1034,38 @@ internal class HomeView(
             LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(16) }
         )
 
+        val debugCard = LinearLayout(context).apply {
+            orientation = VERTICAL
+            setPadding(context.dp(15), context.dp(13), context.dp(15), context.dp(13))
+            background = GlassDrawables.card(
+                context = context,
+                cornerRadiusDp = GlassConfig.RADIUS_CARD_DP,
+                tintColor = GlassConfig.BLOB_BLUE,
+                tintAlpha = 0.10f
+            )
+            addView(sectionLabel(R.string.debug_panel_title), MATCH_PARENT, WRAP_CONTENT)
+            addView(
+                debugFieldsView,
+                LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(6) }
+            )
+            addView(
+                LinearLayout(context).apply {
+                    orientation = HORIZONTAL
+                    addView(copyLogBtn, LayoutParams(0, WRAP_CONTENT, 1f).apply { marginEnd = context.dp(6) })
+                    addView(clearLogBtn, LayoutParams(0, WRAP_CONTENT, 1f))
+                },
+                LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(8) }
+            )
+            addView(
+                debugLogView,
+                LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(8) }
+            )
+        }
+        addView(
+            debugCard,
+            LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(14) }
+        )
+
         addView(
             widgetOffer,
             LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(8) }
@@ -1073,6 +1124,7 @@ internal class HomeView(
         message: String,
         finalReport: String = "",
         voiceSnap: VoiceStateMachine.UiSnapshot = VoiceStateMachine.UiSnapshot(),
+        debugSnap: VoiceDebugLog.DebugSnapshot = VoiceDebugLog.DebugSnapshot(),
         config: AgentConfig? = null,
         addWidget: (() -> Unit)? = null
     ) {
@@ -1158,6 +1210,19 @@ internal class HomeView(
             }
             suppressToggles = false
         }
+
+        debugFieldsView.text = buildString {
+            appendLine("session: ${debugSnap.sessionLabel}  lines: ${debugSnap.totalLines}")
+            appendLine("state: ${debugSnap.state}  mic: ${debugSnap.micOwner}")
+            appendLine("wake: ${debugSnap.wakeMatch}")
+            appendLine("partial: ${debugSnap.partialTranscript}")
+            appendLine("final: ${debugSnap.finalTranscript}")
+            appendLine("parser: ${debugSnap.parserResult}")
+            appendLine("action: ${debugSnap.actionResult}")
+            appendLine("error: ${debugSnap.lastError}")
+            append("times: ${debugSnap.stageTimes}")
+        }
+        debugLogView.text = debugSnap.recentLog.ifBlank { "(no voice events logged yet)" }
 
         if (addWidget != null && !busy) {
             widgetOffer.visibility = VISIBLE

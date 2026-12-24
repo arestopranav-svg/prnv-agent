@@ -111,4 +111,8 @@
     <string name="terminal_confirm_title">Confirm terminal command?</string>
     <string name="tts_test_phrase">Yes boss, I am Anisha. Ready when you are.</string>
     <string name="tts_unavailable">Text-to-speech is not available on this phone.</string>
+    <string name="debug_panel_title">Voice Debug (Phase A)</string>
+    <string name="debug_copy_log">Copy log</string>
+    <string name="debug_clear_log">Clear log</string>
+    <string name="debug_log_copied">Copied %1$d log lines</string>
 </resources>
