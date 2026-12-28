@@ -8,6 +8,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.net.HttpURLConnection
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.coroutines.coroutineContext
 import kotlinx.coroutines.Job
@@ -50,6 +51,8 @@ internal class GeminiGate(
 
     private val mutex = Mutex()
     private val pacing = AiProvider.entries.associateWith { ProviderPace() }
+    private val totalApiCalls = AtomicInteger(0)
+    private val totalImagesSent = AtomicInteger(0)
 
     @Volatile
     private var activeProvider: AiProvider = AiProvider.GEMINI
@@ -57,6 +60,15 @@ internal class GeminiGate(
     fun resetSessionProvider(providers: List<ProviderConfig> = emptyList()) {
         activeProvider = providers.firstOrNull { it.apiKey.isNotBlank() }?.provider ?: AiProvider.GEMINI
     }
+
+    fun resetTaskCounters() {
+        totalApiCalls.set(0)
+        totalImagesSent.set(0)
+    }
+
+    fun apiCallsCount(): Int = totalApiCalls.get()
+
+    fun imagesSentCount(): Int = totalImagesSent.get()
 
     fun activeProviderLabel(): String = activeProvider.displayName
 
@@ -71,7 +83,11 @@ internal class GeminiGate(
         maxSteps: Int,
         sessionContext: String = "",
         onStatus: (String) -> Unit
-    ): GeminiClient.Outcome = executeWithFallback(providers, onStatus) { cfg, connHolder ->
+    ): GeminiClient.Outcome = executeWithFallback(
+        providers = providers,
+        hasImage = !screenshotBase64.isNullOrBlank(),
+        onStatus = onStatus
+    ) { cfg, connHolder, onHttpRequestSent ->
         when (cfg.provider) {
             AiProvider.GEMINI -> geminiClient.nextTurn(
                 apiKey = cfg.apiKey,
@@ -84,7 +100,8 @@ internal class GeminiGate(
                 step = step,
                 maxSteps = maxSteps,
                 sessionContext = sessionContext,
-                connectionHolder = connHolder
+                connectionHolder = connHolder,
+                onHttpRequestSent = onHttpRequestSent
             )
             AiProvider.GROQ -> groqClient.nextTurn(
                 apiKey = cfg.apiKey,
@@ -97,7 +114,8 @@ internal class GeminiGate(
                 step = step,
                 maxSteps = maxSteps,
                 sessionContext = sessionContext,
-                connectionHolder = connHolder
+                connectionHolder = connHolder,
+                onHttpRequestSent = onHttpRequestSent
             )
             AiProvider.OPENROUTER -> openRouterClient.nextTurn(
                 apiKey = cfg.apiKey,
@@ -110,7 +128,8 @@ internal class GeminiGate(
                 step = step,
                 maxSteps = maxSteps,
                 sessionContext = sessionContext,
-                connectionHolder = connHolder
+                connectionHolder = connHolder,
+                onHttpRequestSent = onHttpRequestSent
             )
         }
     }
@@ -124,7 +143,11 @@ internal class GeminiGate(
         treeSummary: String,
         screenshotBase64: String?,
         onStatus: (String) -> Unit
-    ): GeminiClient.Outcome = executeWithFallback(providers, onStatus) { cfg, connHolder ->
+    ): GeminiClient.Outcome = executeWithFallback(
+        providers = providers,
+        hasImage = !screenshotBase64.isNullOrBlank(),
+        onStatus = onStatus
+    ) { cfg, connHolder, onHttpRequestSent ->
         when (cfg.provider) {
             AiProvider.GEMINI -> geminiClient.rewriteReport(
                 apiKey = cfg.apiKey,
@@ -135,7 +158,8 @@ internal class GeminiGate(
                 previousActions = previousActions,
                 treeSummary = treeSummary,
                 screenshotBase64 = screenshotBase64,
-                connectionHolder = connHolder
+                connectionHolder = connHolder,
+                onHttpRequestSent = onHttpRequestSent
             )
             AiProvider.GROQ -> groqClient.rewriteReport(
                 apiKey = cfg.apiKey,
@@ -146,7 +170,8 @@ internal class GeminiGate(
                 previousActions = previousActions,
                 treeSummary = treeSummary,
                 screenshotBase64 = screenshotBase64,
-                connectionHolder = connHolder
+                connectionHolder = connHolder,
+                onHttpRequestSent = onHttpRequestSent
             )
             AiProvider.OPENROUTER -> openRouterClient.rewriteReport(
                 apiKey = cfg.apiKey,
@@ -157,15 +182,17 @@ internal class GeminiGate(
                 previousActions = previousActions,
                 treeSummary = treeSummary,
                 screenshotBase64 = screenshotBase64,
-                connectionHolder = connHolder
+                connectionHolder = connHolder,
+                onHttpRequestSent = onHttpRequestSent
             )
         }
     }
 
     private suspend fun executeWithFallback(
         providers: List<ProviderConfig>,
+        hasImage: Boolean,
         onStatus: (String) -> Unit,
-        request: (ProviderConfig, AtomicReference<HttpURLConnection?>) -> GeminiClient.Outcome
+        request: (ProviderConfig, AtomicReference<HttpURLConnection?>, () -> Unit) -> GeminiClient.Outcome
     ): GeminiClient.Outcome = mutex.withLock {
         val ordered = providers
             .filter { it.apiKey.isNotBlank() }
@@ -182,6 +209,7 @@ internal class GeminiGate(
             .let { if (it >= 0) it else 0 }
 
         var idx = startIdx
+        var fallbacksUsed = 0
         while (idx < ordered.size) {
             val current = ordered[idx]
             activeProvider = current.provider
@@ -202,7 +230,10 @@ internal class GeminiGate(
                 val outcome = try {
                     recordCallStart(current.provider)
                     withContext(Dispatchers.IO) {
-                        request(current, connHolder)
+                        request(current, connHolder) {
+                            totalApiCalls.incrementAndGet()
+                            if (hasImage) totalImagesSent.incrementAndGet()
+                        }
                     }
                 } finally {
                     handle?.dispose()
@@ -212,27 +243,61 @@ internal class GeminiGate(
 
                 Log.i(
                     AgentConstants.LOG_TAG,
-                    "API error provider=${current.provider.displayName} kind=${outcome.kind} http=${outcome.httpCode} attempt=$attempt"
+                    "API error provider=${current.provider.displayName} kind=${outcome.kind} http=${outcome.httpCode} attempt=$attempt hasImage=$hasImage fallbacks=$fallbacksUsed"
                 )
 
-                val isQuotaOrRateLimit = outcome.kind == GeminiClient.ErrorKind.QUOTA_DAILY ||
-                    outcome.kind == GeminiClient.ErrorKind.QUOTA_RATE_LIMIT ||
-                    outcome.httpCode == 429
+                val category = ScreenshotPolicy.categorizeError(outcome.kind)
+                val fallbackAction = ScreenshotPolicy.decideFallback(category, hasImage, fallbacksUsed)
 
-                if (isQuotaOrRateLimit && hasBackup) {
-                    val next = ordered[idx + 1]
-                    activeProvider = next.provider
-                    Log.i(
-                        AgentConstants.LOG_TAG,
-                        "provider_switch from=${current.provider.displayName} to=${next.provider.displayName}"
-                    )
-                    onStatus("${current.provider.displayName} limit reached. Switching to ${next.provider.displayName}…")
-                    idx++
-                    break
-                }
-
-                if (outcome.kind == GeminiClient.ErrorKind.QUOTA_DAILY) {
-                    return@withLock outcome
+                when (fallbackAction) {
+                    ScreenshotPolicy.FallbackAction.STOP_NO_FALLBACK -> {
+                        return@withLock outcome
+                    }
+                    ScreenshotPolicy.FallbackAction.FALLBACK_ONCE_WITH_IMAGE -> {
+                        if (hasBackup) {
+                            val next = ordered[idx + 1]
+                            activeProvider = next.provider
+                            fallbacksUsed++
+                            Log.i(
+                                AgentConstants.LOG_TAG,
+                                "provider_switch from=${current.provider.displayName} to=${next.provider.displayName} reason=$category fallbacks=$fallbacksUsed"
+                            )
+                            onStatus("${current.provider.displayName} unavailable (${outcome.kind}). Switching to ${next.provider.displayName}…")
+                            idx++
+                            break
+                        }
+                        if (category == ScreenshotPolicy.ErrorCategory.TIMEOUT_OR_SERVER && outcome.isRetryable && fallbacksUsed < 1) {
+                            fallbacksUsed++
+                        } else {
+                            return@withLock outcome
+                        }
+                    }
+                    ScreenshotPolicy.FallbackAction.RETRY_OR_FALLBACK -> {
+                        if (hasBackup) {
+                            val next = ordered[idx + 1]
+                            activeProvider = next.provider
+                            val switchReason = if (category == ScreenshotPolicy.ErrorCategory.INVALID_KEY_OR_MODEL) {
+                                "invalid_key_or_model"
+                            } else {
+                                "quota_or_rate_limit"
+                            }
+                            Log.i(
+                                AgentConstants.LOG_TAG,
+                                "provider_switch from=${current.provider.displayName} to=${next.provider.displayName} reason=$switchReason"
+                            )
+                            val switchMsg = if (category == ScreenshotPolicy.ErrorCategory.INVALID_KEY_OR_MODEL) {
+                                "${current.provider.displayName} unavailable. Switching to ${next.provider.displayName}…"
+                            } else {
+                                "${current.provider.displayName} limit reached. Switching to ${next.provider.displayName}…"
+                            }
+                            onStatus(switchMsg)
+                            idx++
+                            break
+                        }
+                        if (outcome.kind == GeminiClient.ErrorKind.QUOTA_DAILY || !outcome.isRetryable) {
+                            return@withLock outcome
+                        }
+                    }
                 }
 
                 if (!outcome.isRetryable || attempt >= AgentConstants.MAX_API_RETRIES) {
@@ -246,16 +311,17 @@ internal class GeminiGate(
                             ?: AgentConstants.BACKOFF_429_MS.getOrElse(attempt - 1) { 60_000L }
                         base + AgentConstants.RETRY_MARGIN_MS
                     }
+                    GeminiClient.ErrorKind.TIMEOUT,
                     GeminiClient.ErrorKind.TRANSIENT_HTTP -> {
                         AgentConstants.BACKOFF_TRANSIENT_MS.getOrElse(attempt - 1) { 10_000L }
                     }
                     else -> return@withLock outcome
                 }
 
-                val label = if (outcome.kind == GeminiClient.ErrorKind.QUOTA_RATE_LIMIT) {
-                    "Rate limit (${current.provider.displayName})"
-                } else {
-                    "Server busy ${current.provider.displayName} (${outcome.httpCode})"
+                val label = when (outcome.kind) {
+                    GeminiClient.ErrorKind.QUOTA_RATE_LIMIT -> "Rate limit (${current.provider.displayName})"
+                    GeminiClient.ErrorKind.TIMEOUT -> "Request timed out (${current.provider.displayName})"
+                    else -> "Server busy ${current.provider.displayName} (${outcome.httpCode})"
                 }
                 Log.i(
                     AgentConstants.LOG_TAG,

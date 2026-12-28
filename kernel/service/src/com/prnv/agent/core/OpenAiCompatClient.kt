@@ -33,7 +33,8 @@ internal class OpenAiCompatClient(
         step: Int,
         maxSteps: Int,
         sessionContext: String = "",
-        connectionHolder: AtomicReference<HttpURLConnection?>? = null
+        connectionHolder: AtomicReference<HttpURLConnection?>? = null,
+        onHttpRequestSent: (() -> Unit)? = null
     ): GeminiClient.Outcome {
         val prompt = GeminiClient.buildTurnPrompt(
             command = command,
@@ -52,7 +53,8 @@ internal class OpenAiCompatClient(
             userPrompt = prompt,
             screenshotBase64 = screenshotBase64,
             temperature = 0.1,
-            connectionHolder = connectionHolder
+            connectionHolder = connectionHolder,
+            onHttpRequestSent = onHttpRequestSent
         ) { jsonText -> GeminiClient.parseTurnJson(jsonText, providerLabel) }
     }
 
@@ -65,7 +67,8 @@ internal class OpenAiCompatClient(
         previousActions: List<String>,
         treeSummary: String,
         screenshotBase64: String?,
-        connectionHolder: AtomicReference<HttpURLConnection?>? = null
+        connectionHolder: AtomicReference<HttpURLConnection?>? = null,
+        onHttpRequestSent: (() -> Unit)? = null
     ): GeminiClient.Outcome {
         val prompt = GeminiClient.buildReportPrompt(
             command = command,
@@ -81,7 +84,8 @@ internal class OpenAiCompatClient(
             userPrompt = prompt,
             screenshotBase64 = screenshotBase64,
             temperature = 0.2,
-            connectionHolder = connectionHolder
+            connectionHolder = connectionHolder,
+            onHttpRequestSent = onHttpRequestSent
         ) { jsonText -> GeminiClient.parseReportJson(jsonText, providerLabel) }
     }
 
@@ -93,6 +97,7 @@ internal class OpenAiCompatClient(
         screenshotBase64: String?,
         temperature: Double,
         connectionHolder: AtomicReference<HttpURLConnection?>?,
+        onHttpRequestSent: (() -> Unit)?,
         parser: (String) -> GeminiClient.Outcome
     ): GeminiClient.Outcome {
         val firstBody = buildChatBody(
@@ -103,7 +108,7 @@ internal class OpenAiCompatClient(
             temperature = temperature,
             includeJsonFormat = true
         )
-        val first = sendPost(apiKey, model, firstBody, connectionHolder, parser)
+        val first = sendPost(apiKey, model, firstBody, connectionHolder, onHttpRequestSent, parser)
         if (first is GeminiClient.Outcome.Error &&
             first.kind == GeminiClient.ErrorKind.BAD_REQUEST &&
             first.message.contains("response_format", ignoreCase = true)
@@ -116,7 +121,7 @@ internal class OpenAiCompatClient(
                 temperature = temperature,
                 includeJsonFormat = false
             )
-            return sendPost(apiKey, model, fallbackBody, connectionHolder, parser)
+            return sendPost(apiKey, model, fallbackBody, connectionHolder, onHttpRequestSent, parser)
         }
         return first
     }
@@ -164,6 +169,7 @@ internal class OpenAiCompatClient(
         model: String,
         body: JSONObject,
         connectionHolder: AtomicReference<HttpURLConnection?>?,
+        onHttpRequestSent: (() -> Unit)?,
         parser: (String) -> GeminiClient.Outcome
     ): GeminiClient.Outcome {
         val cleanKey = apiKey.trim()
@@ -198,6 +204,7 @@ internal class OpenAiCompatClient(
 
         connectionHolder?.set(connection)
         return try {
+            onHttpRequestSent?.invoke()
             connection.outputStream.use { out ->
                 out.write(body.toString().toByteArray(Charsets.UTF_8))
             }
@@ -214,8 +221,9 @@ internal class OpenAiCompatClient(
             parser(jsonText)
         } catch (_: SocketTimeoutException) {
             GeminiClient.Outcome.Error(
-                GeminiClient.ErrorKind.NO_INTERNET,
-                "$providerLabel request timed out. Check your connection and try again."
+                GeminiClient.ErrorKind.TIMEOUT,
+                "$providerLabel request timed out. Check your connection and try again.",
+                isRetryable = true
             )
         } catch (_: UnknownHostException) {
             GeminiClient.Outcome.Error(
@@ -260,7 +268,15 @@ internal class OpenAiCompatClient(
                 "$providerLabel returned no action choices."
             )
         }
-        val message = choices.optJSONObject(0)?.optJSONObject("message")
+        val firstChoice = choices.optJSONObject(0)
+        val finishReason = firstChoice?.optString("finish_reason").orEmpty()
+        if (finishReason.equals("content_filter", ignoreCase = true)) {
+            return null to GeminiClient.Outcome.Error(
+                GeminiClient.ErrorKind.CONTENT_BLOCKED,
+                "$providerLabel blocked the response (content_filter)."
+            )
+        }
+        val message = firstChoice?.optJSONObject("message")
             ?: return null to GeminiClient.Outcome.Error(
                 GeminiClient.ErrorKind.BAD_RESPONSE,
                 "$providerLabel response had no message content."
@@ -351,6 +367,15 @@ internal class OpenAiCompatClient(
                 httpCode = code,
                 retryAfterMs = retryMs,
                 isRetryable = true
+            )
+        }
+
+        if (code == 413) {
+            return GeminiClient.Outcome.Error(
+                kind = GeminiClient.ErrorKind.PAYLOAD_TOO_LARGE,
+                message = "$providerLabel request payload too large: ${apiMessage.ifBlank { "HTTP 413" }}",
+                httpCode = code,
+                isRetryable = false
             )
         }
 

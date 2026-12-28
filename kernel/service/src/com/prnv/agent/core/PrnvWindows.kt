@@ -165,7 +165,8 @@ class PrnvWindows : AccessibilityService() {
             val base64Jpeg: String,
             val width: Int,
             val height: Int,
-            val isMostlyBlack: Boolean
+            val isMostlyBlack: Boolean,
+            val sizeBytes: Int = 0
         ) : ScreenshotOutcome()
         data class Error(val message: String) : ScreenshotOutcome()
     }
@@ -229,8 +230,9 @@ class PrnvWindows : AccessibilityService() {
                                             if (!scaled.compress(Bitmap.CompressFormat.JPEG, quality, out)) {
                                                 ScreenshotOutcome.Error("Could not JPEG-encode screenshot.")
                                             } else {
-                                                val encoded = Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
-                                                ScreenshotOutcome.Ok(encoded, scaled.width, scaled.height, mostlyBlack)
+                                                val jpegBytes = out.toByteArray()
+                                                val encoded = Base64.encodeToString(jpegBytes, Base64.NO_WRAP)
+                                                ScreenshotOutcome.Ok(encoded, scaled.width, scaled.height, mostlyBlack, jpegBytes.size)
                                             }
                                         } finally {
                                             if (scaled !== sw) scaled.recycle()

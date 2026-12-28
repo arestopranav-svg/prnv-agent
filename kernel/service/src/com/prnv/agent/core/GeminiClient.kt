@@ -75,7 +75,10 @@ internal class GeminiClient {
         NO_MODEL,
         MODEL_NOT_FOUND,
         BAD_REQUEST,
+        PAYLOAD_TOO_LARGE,
+        CONTENT_BLOCKED,
         NO_INTERNET,
+        TIMEOUT,
         QUOTA_DAILY,
         QUOTA_RATE_LIMIT,
         TRANSIENT_HTTP,
@@ -94,10 +97,11 @@ internal class GeminiClient {
         step: Int,
         maxSteps: Int,
         sessionContext: String = "",
-        connectionHolder: AtomicReference<HttpURLConnection?>? = null
+        connectionHolder: AtomicReference<HttpURLConnection?>? = null,
+        onHttpRequestSent: (() -> Unit)? = null
     ): Outcome {
         val body = buildTurnBody(command, screenshotBase64, treeSummary, previousActions, findings, step, maxSteps, sessionContext)
-        return sendPost(apiKey, model, body, connectionHolder) { raw -> parseTurnResponse(raw) }
+        return sendPost(apiKey, model, body, connectionHolder, onHttpRequestSent) { raw -> parseTurnResponse(raw) }
     }
 
     fun rewriteReport(
@@ -109,10 +113,11 @@ internal class GeminiClient {
         previousActions: List<String>,
         treeSummary: String,
         screenshotBase64: String?,
-        connectionHolder: AtomicReference<HttpURLConnection?>? = null
+        connectionHolder: AtomicReference<HttpURLConnection?>? = null,
+        onHttpRequestSent: (() -> Unit)? = null
     ): Outcome {
         val body = buildReportBody(command, draftReport, findings, previousActions, treeSummary, screenshotBase64)
-        return sendPost(apiKey, model, body, connectionHolder) { raw -> parseReportResponse(raw) }
+        return sendPost(apiKey, model, body, connectionHolder, onHttpRequestSent) { raw -> parseReportResponse(raw) }
     }
 
     private fun sendPost(
@@ -120,6 +125,7 @@ internal class GeminiClient {
         model: String,
         body: JSONObject,
         connectionHolder: AtomicReference<HttpURLConnection?>?,
+        onHttpRequestSent: (() -> Unit)?,
         parser: (String) -> Outcome
     ): Outcome {
         val cleanKey = apiKey.trim()
@@ -147,6 +153,7 @@ internal class GeminiClient {
 
         connectionHolder?.set(connection)
         return try {
+            onHttpRequestSent?.invoke()
             connection.outputStream.use { out ->
                 out.write(body.toString().toByteArray(Charsets.UTF_8))
             }
@@ -160,7 +167,7 @@ internal class GeminiClient {
             if (code !in 200..299) return mapHttpError(code, raw, retryAfterHeader)
             parser(raw)
         } catch (_: SocketTimeoutException) {
-            Outcome.Error(ErrorKind.NO_INTERNET, "Gemini request timed out. Check your connection and try again.")
+            Outcome.Error(ErrorKind.TIMEOUT, "Gemini request timed out. Check your connection and try again.", isRetryable = true)
         } catch (_: UnknownHostException) {
             Outcome.Error(ErrorKind.NO_INTERNET, "No internet connection (could not reach Gemini).")
         } catch (_: ConnectException) {
@@ -265,11 +272,17 @@ internal class GeminiClient {
         val candidates = root.optJSONArray("candidates")
         if (candidates == null || candidates.length() == 0) {
             val blockReason = root.optJSONObject("promptFeedback")?.optString("blockReason").orEmpty()
-            val detail = if (blockReason.isNotBlank()) "Gemini blocked the request ($blockReason)."
-            else "Gemini returned no action candidates."
-            return null to Outcome.Error(ErrorKind.BAD_RESPONSE, detail)
+            return if (blockReason.isNotBlank()) {
+                null to Outcome.Error(ErrorKind.CONTENT_BLOCKED, "Gemini blocked the request ($blockReason).")
+            } else {
+                null to Outcome.Error(ErrorKind.BAD_RESPONSE, "Gemini returned no action candidates.")
+            }
         }
         val first = candidates.getJSONObject(0)
+        val finishReason = first.optString("finishReason").orEmpty()
+        if (finishReason in blockedFinishReasons) {
+            return null to Outcome.Error(ErrorKind.CONTENT_BLOCKED, "Gemini blocked the response ($finishReason).")
+        }
         val contentParts = first.optJSONObject("content")?.optJSONArray("parts")
             ?: return null to Outcome.Error(ErrorKind.BAD_RESPONSE, "Gemini response had no content parts.")
         val text = buildString {
@@ -341,6 +354,15 @@ internal class GeminiClient {
             )
         }
 
+        if (code == 413) {
+            return Outcome.Error(
+                kind = ErrorKind.PAYLOAD_TOO_LARGE,
+                message = "Request payload too large: ${apiMessage.ifBlank { "HTTP 413" }}",
+                httpCode = code,
+                isRetryable = false
+            )
+        }
+
         if (code == 400) {
             return Outcome.Error(
                 kind = ErrorKind.BAD_REQUEST,
@@ -386,6 +408,8 @@ internal class GeminiClient {
         )
     }
 
+    internal fun parseSingleAction(obj: JSONObject): Action? = Companion.parseSingleAction(obj)
+
     // Retry/quota/network helpers live in companion object for reuse by backup providers.
 
     companion object {
@@ -396,6 +420,7 @@ internal class GeminiClient {
             "tap", "swipe", "type", "terminal_type", "send", "back", "home", "open_app", "open_url", "wait", "done", "ask", "ask_user"
         )
         private val ALLOWED_RISKS = setOf("none", "delete", "pay", "install")
+        private val blockedFinishReasons = setOf("SAFETY", "BLOCKLIST", "PROHIBITED_CONTENT", "RECITATION", "SPII")
 
         internal fun buildTurnPrompt(
             command: String,
@@ -515,7 +540,7 @@ internal class GeminiClient {
             }
         }
 
-        private fun parseSingleAction(obj: JSONObject): Action? {
+        internal fun parseSingleAction(obj: JSONObject): Action? {
             val type = obj.optString("action").trim().lowercase()
             if (type !in ALLOWED_ACTIONS) return null
             val index = if (obj.has("index") && !obj.isNull("index")) obj.optInt("index", -1) else -1
@@ -535,6 +560,7 @@ internal class GeminiClient {
                 y2 = obj.optInt("y2", 0).coerceIn(0, 1000),
                 text = obj.optString("text", ""),
                 pkg = obj.optString("package", "").trim(),
+                url = obj.optString("url", ""),
                 reason = obj.optString("reason", "").trim(),
                 risk = risk,
                 waitSeconds = clampedWait,
@@ -673,7 +699,7 @@ Rules:
 - BATCHING: Batch up to 6 predictable actions on the SAME screen in one turn instead of one API call per tap (for example: multiple calculator buttons like 2,5,+,4,=, or tapping a text field then typing then calling send). NEVER batch actions after open_app, open_url, terminal_type, send, back, home, ask_user, or navigation.
 - TERMUX / TERMINAL: When the foreground package is com.termux (or another terminal app), ALWAYS use {"action":"terminal_type","command":"exact shell command","enter":true} — one exact command per action. Never tap keyboard letters or use "type" in Termux.
 - ASK USER: When the command is ambiguous, a contact/chat name matches multiple items or none, or you need missing info, call {"action":"ask_user","question":"short clear question in English"}. Never guess.
-- Set "needs_screenshot": true ONLY when the tree lacks visual info (terminals like Termux, games, canvas, WebView, image-only buttons, checking layout/photos, or verifying visual details).
+- Set "needs_screenshot": true ONLY when the tree lacks visual info (games, canvas, WebView, image-only buttons, checking layout/photos, verifying visual details, or a terminal whose output is unreadable in the tree). Do NOT request a screenshot just because the screen looks unchanged or because you are in a terminal with readable output.
 - Use "type" ONLY for real editable text fields. For calculators, keypads, dialers, PIN pads, games, and on-screen buttons, TAP each button.
 - MESSAGING: When the user's command asks to send (send, bhej, bhejo, pathao, send karo, reply, message bhejo, etc.), after typing the message you MUST call {"action":"send"}. Do NOT ask for confirmation for sending a message. Send only to the contact the user named.
 - WAIT: Use {"action":"wait","wait_seconds":N} (1-60) when waiting for loading/playback.

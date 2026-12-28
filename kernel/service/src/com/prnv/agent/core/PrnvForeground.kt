@@ -637,6 +637,7 @@ class PrnvForeground : Service() {
         continueFromCurrent: Boolean
     ) {
         gate.resetSessionProvider(providers)
+        gate.resetTaskCounters()
         val history = mutableListOf<String>()
         val plainSteps = mutableListOf<String>()
         val findings = mutableListOf<String>()
@@ -646,6 +647,14 @@ class PrnvForeground : Service() {
         var forceScreenshotNext = false
         var lastTree = PrnvWindows.TreeSnapshot("", "{\"pkg\":\"\",\"nodes\":[]}", "", emptyList(), 0, isSparse = true)
         var lastScreenshot: String? = null
+        var lastScreenshotTreeHash: Int? = null
+        var lastScreenshotBytes = 0
+        val imagedTreeHashes = mutableSetOf<Int>()
+        var unchangedLocalWaits = 0
+        var notifiedUnchangedHash: Int? = null
+        var hadActionLastStep = false
+        var lastActionWasWait = false
+        var hasUserReply = false
         var currentCommand = command
         val loopGuard = AgentLoopGuard()
         var pendingLoopDirective = ""
@@ -753,12 +762,79 @@ class PrnvForeground : Service() {
                 lastTree = tree
                 val inTerminal = tree.currentPackage in AgentConstants.TERMINAL_PACKAGES
                 val treeUnchanged = lastTreeHash != null && tree.treeHash == lastTreeHash
-                val needShot = tree.isSparse || modelRequestedScreenshot || forceScreenshotNext || treeUnchanged || inTerminal
+                if (!treeUnchanged) {
+                    unchangedLocalWaits = 0
+                    notifiedUnchangedHash = null
+                }
+
+                val terminalReadable = if (inTerminal) {
+                    ScreenshotPolicy.isTerminalOutputReadable(
+                        nodeTexts = tree.nodes.map { it.label() },
+                        isSparse = tree.isSparse
+                    )
+                } else {
+                    true
+                }
+
+                val shotDecision = ScreenshotPolicy.decideScreenshot(
+                    ScreenshotPolicy.ScreenshotInput(
+                        treeHash = tree.treeHash,
+                        isSparse = tree.isSparse,
+                        inTerminal = inTerminal,
+                        terminalReadable = terminalReadable,
+                        modelRequestedScreenshot = modelRequestedScreenshot,
+                        forceScreenshotNext = forceScreenshotNext,
+                        imagedTreeHashes = imagedTreeHashes
+                    )
+                )
                 modelRequestedScreenshot = false
                 forceScreenshotNext = false
 
+                val unchangedDecision = ScreenshotPolicy.decideUnchangedScreen(
+                    ScreenshotPolicy.UnchangedScreenInput(
+                        treeUnchanged = treeUnchanged,
+                        hadActionLastStep = hadActionLastStep,
+                        lastActionWasWait = lastActionWasWait,
+                        hasLoopDirective = pendingLoopDirective.isNotBlank(),
+                        hasUserReply = hasUserReply,
+                        needsScreenshotAllowed = shotDecision.shouldCapture,
+                        localWaitCount = unchangedLocalWaits,
+                        maxLocalWaits = AgentConstants.UNCHANGED_MAX_LOCAL_WAITS,
+                        alreadyNotifiedUnchangedHash = notifiedUnchangedHash,
+                        currentTreeHash = tree.treeHash
+                    )
+                )
+
+                if (unchangedDecision == ScreenshotPolicy.UnchangedScreenAction.WAIT_LOCALLY_FIRST) {
+                    unchangedLocalWaits++
+                    val localLog = "step=$step mode=local reason=unchanged_wait wait=$unchangedLocalWaits/${AgentConstants.UNCHANGED_MAX_LOCAL_WAITS} imgKb=0 calls=${gate.apiCallsCount()}"
+                    Log.i(AgentConstants.LOG_TAG, localLog)
+                    VoiceDebugLog.event("step_obs", localLog)
+                    updateStatus("Step $step/${AgentConstants.MAX_STEPS}: waiting for screen update…")
+                    delay(AgentConstants.UNCHANGED_LOCAL_WAIT_MS)
+                    continue
+                }
+
+                if (unchangedDecision == ScreenshotPolicy.UnchangedScreenAction.STOP_STUCK) {
+                    val stuckMsg = "Stopped: screen did not change after waiting and retrying with no new progress."
+                    val stopLog = "step=$step mode=local reason=unchanged_stop imgKb=0 calls=${gate.apiCallsCount()}"
+                    Log.i(AgentConstants.LOG_TAG, stopLog)
+                    VoiceDebugLog.event("step_obs", stopLog)
+                    addProblem(problems, stuckMsg)
+                    completeTask(currentCommand, buildLocalReport(stuckMsg, findings, plainSteps, problems), "Stopped (screen stuck)")
+                    return
+                }
+
+                val noEffectNote = if (unchangedDecision == ScreenshotPolicy.UnchangedScreenAction.CALL_AI_NO_EFFECT) {
+                    notifiedUnchangedHash = tree.treeHash
+                    "NO EFFECT: Screen did not change after the previous action and local waits. Do NOT repeat the same action. Choose a different element, press back, or call done and report what is stuck."
+                } else ""
+                hasUserReply = false
+
                 var screenshotBase64: String? = null
-                if (needShot) {
+                var shotSizeBytes = 0
+                val shotReason = if (shotDecision.shouldCapture) shotDecision.reason else ScreenshotPolicy.ScreenshotReason.NONE
+                if (shotDecision.shouldCapture) {
                     updateStatus("Step $step/${AgentConstants.MAX_STEPS}: capturing screen…")
                     val shot = withOverlaysHidden {
                         ax.captureScreenshotBase64(
@@ -769,7 +845,11 @@ class PrnvForeground : Service() {
                     when (shot) {
                         is PrnvWindows.ScreenshotOutcome.Ok -> {
                             screenshotBase64 = shot.base64Jpeg
+                            shotSizeBytes = shot.sizeBytes
                             lastScreenshot = shot.base64Jpeg
+                            lastScreenshotTreeHash = tree.treeHash
+                            lastScreenshotBytes = shot.sizeBytes
+                            imagedTreeHashes.add(tree.treeHash)
                             if (shot.isMostlyBlack) {
                                 addProblem(problems, "Android blocked screenshot (secure/black window).")
                                 addFinding(findings, "Current screen produced a black/secure screenshot.")
@@ -777,7 +857,9 @@ class PrnvForeground : Service() {
                         }
                         is PrnvWindows.ScreenshotOutcome.Error -> {
                             addProblem(problems, shot.message)
-                            Log.i(AgentConstants.LOG_TAG, "step=$step screenshot error")
+                            val errLog = "step=$step mode=local reason=screenshot_error imgKb=0 calls=${gate.apiCallsCount()}"
+                            Log.i(AgentConstants.LOG_TAG, errLog)
+                            VoiceDebugLog.event("step_obs", errLog)
                             if (tree.isSparse) {
                                 completeTask(
                                     currentCommand,
@@ -792,7 +874,8 @@ class PrnvForeground : Service() {
 
                 lastTreeHash = tree.treeHash
                 val modeTag = if (screenshotBase64 != null) "tree+image" else "tree"
-                Log.i(AgentConstants.LOG_TAG, "step=$step call mode=$modeTag nodes=${tree.nodes.size}")
+                val imgKb = if (screenshotBase64 != null) (shotSizeBytes + 1023) / 1024 else 0
+                val reasonTag = if (shotDecision.suppressedDuplicate) "suppressed_duplicate" else shotReason.name.lowercase()
                 updateStatus("Step $step/${AgentConstants.MAX_STEPS} (${gate.activeProviderLabel()}): thinking ($modeTag)…")
 
                 val baseSessionContext = if (isVoiceSession || VoiceStateMachine.shouldContinueFromCurrentScreen()) {
@@ -800,7 +883,11 @@ class PrnvForeground : Service() {
                 } else ""
                 val sessionContext = buildString {
                     if (baseSessionContext.isNotBlank()) appendLine(baseSessionContext)
-                    if (pendingLoopDirective.isNotBlank()) append(pendingLoopDirective)
+                    if (pendingLoopDirective.isNotBlank()) {
+                        append(pendingLoopDirective)
+                    } else if (noEffectNote.isNotBlank()) {
+                        append(noEffectNote)
+                    }
                 }.trim()
                 pendingLoopDirective = ""
 
@@ -817,6 +904,9 @@ class PrnvForeground : Service() {
                 ) { waitStatus ->
                     updateStatus(waitStatus, dotColor = 0xffffb74d.toInt())
                 }
+                val stepLog = "step=$step mode=$modeTag reason=$reasonTag imgKb=$imgKb calls=${gate.apiCallsCount()}"
+                Log.i(AgentConstants.LOG_TAG, stepLog)
+                VoiceDebugLog.event("step_obs", stepLog)
 
                 if (!serviceScope.isActive || active !== this) return
 
@@ -854,6 +944,8 @@ class PrnvForeground : Service() {
                             tree = tree,
                             expectedPkg = expectedPkg,
                             lastScreenshot = lastScreenshot,
+                            lastScreenshotTreeHash = lastScreenshotTreeHash,
+                            lastScreenshotBytes = lastScreenshotBytes,
                             findings = findings,
                             history = history,
                             plainSteps = plainSteps,
@@ -863,6 +955,7 @@ class PrnvForeground : Service() {
                         )
                         if (batchOutcome.updatedCommand != null) {
                             currentCommand = batchOutcome.updatedCommand
+                            hasUserReply = true
                         }
                         if (batchOutcome.forceScreenshotNext) {
                             forceScreenshotNext = true
@@ -870,6 +963,8 @@ class PrnvForeground : Service() {
                         if (batchOutcome.loopDirective.isNotBlank()) {
                             pendingLoopDirective = batchOutcome.loopDirective
                         }
+                        hadActionLastStep = batchOutcome.didExecuteAction
+                        lastActionWasWait = batchOutcome.lastActionWasWait
                         if (batchOutcome.stopLoop) return
                     }
                 }
@@ -883,7 +978,9 @@ class PrnvForeground : Service() {
                 findings = findings,
                 plainSteps = plainSteps,
                 lastTree = lastTree,
-                lastScreenshot = lastScreenshot
+                lastScreenshot = lastScreenshot,
+                lastScreenshotTreeHash = lastScreenshotTreeHash,
+                lastScreenshotBytes = lastScreenshotBytes
             )
             completeTask(currentCommand, maxStepsReport, getString(R.string.status_max_steps))
         } catch (_: CancellationException) {
@@ -901,7 +998,9 @@ class PrnvForeground : Service() {
         val stopLoop: Boolean,
         val updatedCommand: String? = null,
         val forceScreenshotNext: Boolean = false,
-        val loopDirective: String = ""
+        val loopDirective: String = "",
+        val didExecuteAction: Boolean = false,
+        val lastActionWasWait: Boolean = false
     )
 
     private suspend fun executeBatch(
@@ -913,6 +1012,8 @@ class PrnvForeground : Service() {
         tree: PrnvWindows.TreeSnapshot,
         expectedPkg: String,
         lastScreenshot: String?,
+        lastScreenshotTreeHash: Int?,
+        lastScreenshotBytes: Int,
         findings: MutableList<String>,
         history: MutableList<String>,
         plainSteps: MutableList<String>,
@@ -922,6 +1023,7 @@ class PrnvForeground : Service() {
     ): BatchOutcome {
         var overlaysHidden = false
         var forceScreenshotNext = false
+        var executedAny = false
         try {
             if (hideOnceForBatch) {
                 controls?.setHiddenForCapture(true)
@@ -936,7 +1038,7 @@ class PrnvForeground : Service() {
                 val liveTree = if (idx == 0) tree else ax.dumpTreeSummary()
                 if (idx > 0 && expectedPkg.isNotBlank() && liveTree.currentPackage.isNotBlank() && liveTree.currentPackage != expectedPkg) {
                     history.add("batch_aborted(foreground_app_changed)")
-                    return BatchOutcome(false)
+                    return BatchOutcome(false, didExecuteAction = executedAny)
                 }
 
                 if (action.type == "done") {
@@ -950,7 +1052,9 @@ class PrnvForeground : Service() {
                         findings = findings,
                         plainSteps = plainSteps,
                         lastTree = tree,
-                        lastScreenshot = lastScreenshot
+                        lastScreenshot = lastScreenshot,
+                        lastScreenshotTreeHash = lastScreenshotTreeHash,
+                        lastScreenshotBytes = lastScreenshotBytes
                     )
                     completeTask(command, ReportSanitizer.sanitizeReport(finalReport), "Task finished")
                     return BatchOutcome(true)
@@ -996,7 +1100,7 @@ class PrnvForeground : Service() {
                     }
                     history.add("${action.summary()} -> ok")
                     addPlainStep(plainSteps, "Waited ${clampedSec}s")
-                    return BatchOutcome(false)
+                    return BatchOutcome(false, didExecuteAction = executedAny, lastActionWasWait = true)
                 }
 
                 val targetNode = resolveTargetNode(action, liveTree)
@@ -1060,9 +1164,10 @@ class PrnvForeground : Service() {
                 updateStatus(liveLabel)
                 Log.i(AgentConstants.LOG_TAG, "step=$step action=${action.type} batch=${idx + 1}/${actions.size}")
                 val result = executeSingleAction(action, targetNode, problems)
+                executedAny = true
                 history.add("${action.summary()} -> $result")
                 if (result.startsWith("ok")) addPlainStep(plainSteps, liveLabel)
-                if (action.type == "terminal_type" || action.type == "open_url") forceScreenshotNext = true
+                if (action.type == "open_url") forceScreenshotNext = true
 
                 if (result.startsWith("safety_blocked")) {
                     restoreOverlaysIfHidden(overlaysHidden)
@@ -1097,7 +1202,7 @@ class PrnvForeground : Service() {
                     if (action.type in setOf("back", "home") && result.startsWith("ok")) {
                         waitForTreeChange(liveTree.treeHash)
                     }
-                    return BatchOutcome(false, forceScreenshotNext = forceScreenshotNext)
+                    return BatchOutcome(false, forceScreenshotNext = forceScreenshotNext, didExecuteAction = executedAny)
                 }
 
                 if (idx < actions.lastIndex) {
@@ -1109,7 +1214,7 @@ class PrnvForeground : Service() {
         } finally {
             restoreOverlaysIfHidden(overlaysHidden)
         }
-        return BatchOutcome(false, forceScreenshotNext = forceScreenshotNext)
+        return BatchOutcome(false, forceScreenshotNext = forceScreenshotNext, didExecuteAction = executedAny)
     }
 
     /** Feature 4: asks a question with 0 API calls, speaks if voiceQuestionsEnabled, accepts voice or typed answer. */
@@ -1247,7 +1352,7 @@ class PrnvForeground : Service() {
             return BatchOutcome(stopLoop = true)
         }
         val directive = "LOOP GUARD: ${block.safeDescription} already ran ${block.executionCount} times on this unchanged screen and was blocked (block ${block.totalBlocks}/${AgentConstants.LOOP_MAX_BLOCKED_ATTEMPTS}). Do NOT repeat it. Choose a different element, press back, or call done and report what is stuck."
-        return BatchOutcome(stopLoop = false, forceScreenshotNext = true, loopDirective = directive)
+        return BatchOutcome(stopLoop = false, forceScreenshotNext = false, loopDirective = directive)
     }
 
     private fun resolveTapPixels(
@@ -1690,10 +1795,22 @@ class PrnvForeground : Service() {
         findings: List<String>,
         plainSteps: List<String>,
         lastTree: PrnvWindows.TreeSnapshot,
-        lastScreenshot: String?
+        lastScreenshot: String?,
+        lastScreenshotTreeHash: Int?,
+        lastScreenshotBytes: Int
     ): String {
         val uniqueFindings = ReportSanitizer.capFindings(findings)
         if (!isReportTooShort(draft, command)) return ReportSanitizer.sanitizeReport(draft)
+        val attachImage = ScreenshotPolicy.shouldAttachImageForReport(
+            findings = uniqueFindings,
+            treeIsSparse = lastTree.isSparse,
+            lastScreenshot = lastScreenshot,
+            lastScreenshotTreeHash = lastScreenshotTreeHash,
+            currentTreeHash = lastTree.treeHash
+        )
+        val reportScreenshot = if (attachImage) lastScreenshot else null
+        val reportMode = if (attachImage) "tree+image" else "tree"
+        val reportImgKb = if (attachImage) (lastScreenshotBytes + 1023) / 1024 else 0
         updateStatus("Writing detailed report (${gate.activeProviderLabel()})…")
         val rewritten = gate.rewriteReport(
             providers = providers,
@@ -1702,10 +1819,13 @@ class PrnvForeground : Service() {
             findings = uniqueFindings,
             previousActions = plainSteps.takeLast(AgentConstants.MAX_HISTORY_ITEMS),
             treeSummary = lastTree.summaryJson,
-            screenshotBase64 = lastScreenshot
+            screenshotBase64 = reportScreenshot
         ) { waitStatus ->
             updateStatus(waitStatus, dotColor = 0xffffb74d.toInt())
         }
+        val reportLog = "report mode=$reportMode imgKb=$reportImgKb calls=${gate.apiCallsCount()}"
+        Log.i(AgentConstants.LOG_TAG, reportLog)
+        VoiceDebugLog.event("report_obs", reportLog)
         return if (rewritten is GeminiClient.Outcome.ReportOk && rewritten.report.isNotBlank()) {
             ReportSanitizer.sanitizeReport(rewritten.report)
         } else {
@@ -1732,6 +1852,9 @@ class PrnvForeground : Service() {
     }
 
     private fun completeTask(command: String, fullReport: String, shortPill: String) {
+        val endLog = "task_end calls=${gate.apiCallsCount()} images=${gate.imagesSentCount()}"
+        Log.i(AgentConstants.LOG_TAG, endLog)
+        VoiceDebugLog.event("task_end", endLog)
         val sanitized = ReportSanitizer.sanitizeReport(fullReport)
         val oneLine = sanitized.lineSequence().firstOrNull { it.startsWith("RESULT:") }
             ?.removePrefix("RESULT:")?.trim().orEmpty().ifBlank { shortPill }

@@ -57,6 +57,9 @@ internal object AgentConstants {
     const val SCREENSHOT_THROTTLE_RETRY_MS = 600L
     const val SCREENSHOT_MAX_LOCAL_RETRIES = 4
     const val OVERLAY_HIDE_SETTLE_MS = 50L
+    const val UNCHANGED_LOCAL_WAIT_MS = 450L
+    const val UNCHANGED_MAX_LOCAL_WAITS = 2
+    const val TERMINAL_MIN_READABLE_CHARS = 24
 
     // Terminal packages (use terminal_type clipboard paste instead of editable typing).
     val TERMINAL_PACKAGES = setOf("com.termux")
