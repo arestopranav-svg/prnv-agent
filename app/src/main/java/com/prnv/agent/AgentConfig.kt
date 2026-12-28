@@ -19,6 +19,35 @@ class AgentConfig(context: Context) {
             prefs.edit().putString(KEY_MODEL, cleaned).apply()
         }
 
+    var groqApiKey: String
+        get() = prefs.getString(KEY_GROQ_API_KEY, "").orEmpty().trim()
+        set(value) {
+            prefs.edit().putString(KEY_GROQ_API_KEY, value.trim()).apply()
+        }
+
+    var groqModel: String
+        get() = prefs.getString(KEY_GROQ_MODEL, DEFAULT_GROQ_MODEL).orEmpty().trim().ifEmpty { DEFAULT_GROQ_MODEL }
+        set(value) {
+            val cleaned = value.trim().ifEmpty { DEFAULT_GROQ_MODEL }
+            prefs.edit().putString(KEY_GROQ_MODEL, cleaned).apply()
+        }
+
+    var openRouterApiKey: String
+        get() = prefs.getString(KEY_OPENROUTER_API_KEY, "").orEmpty().trim()
+        set(value) {
+            prefs.edit().putString(KEY_OPENROUTER_API_KEY, value.trim()).apply()
+        }
+
+    var openRouterModel: String
+        get() = prefs.getString(KEY_OPENROUTER_MODEL, DEFAULT_OPENROUTER_MODEL).orEmpty().trim().ifEmpty { DEFAULT_OPENROUTER_MODEL }
+        set(value) {
+            val cleaned = value.trim().ifEmpty { DEFAULT_OPENROUTER_MODEL }
+            prefs.edit().putString(KEY_OPENROUTER_MODEL, cleaned).apply()
+        }
+
+    fun hasAnyApiKey(): Boolean =
+        apiKey.isNotEmpty() || groqApiKey.isNotEmpty() || openRouterApiKey.isNotEmpty()
+
     var lastCommand: String
         get() = prefs.getString(KEY_LAST_COMMAND, "").orEmpty()
         set(value) {
@@ -88,8 +117,18 @@ class AgentConfig(context: Context) {
         prefs.edit().remove(KEY_API_KEY).apply()
     }
 
+    fun clearGroqApiKey() {
+        prefs.edit().remove(KEY_GROQ_API_KEY).apply()
+    }
+
+    fun clearOpenRouterApiKey() {
+        prefs.edit().remove(KEY_OPENROUTER_API_KEY).apply()
+    }
+
     companion object {
         const val DEFAULT_MODEL = "gemini-3.5-flash-lite"
+        const val DEFAULT_GROQ_MODEL = "qwen/qwen3.8-27b"
+        const val DEFAULT_OPENROUTER_MODEL = "nvidia/nemotron-3.5-super-vl:free"
         const val DEFAULT_LANG = "en-IN"
         const val LANG_HINDI = "hi-IN"
         const val LANG_ASSAMESE = "as-IN"
@@ -100,6 +139,10 @@ class AgentConfig(context: Context) {
         private const val PREFS_NAME = "agent_config"
         private const val KEY_API_KEY = "gemini_api_key"
         private const val KEY_MODEL = "gemini_model"
+        private const val KEY_GROQ_API_KEY = "groq_api_key"
+        private const val KEY_GROQ_MODEL = "groq_model"
+        private const val KEY_OPENROUTER_API_KEY = "openrouter_api_key"
+        private const val KEY_OPENROUTER_MODEL = "openrouter_model"
         private const val KEY_LAST_COMMAND = "last_command"
         private const val KEY_OVERLAY_EDGE_SIDE = "overlay_edge_side"
         private const val KEY_OVERLAY_Y_FRACTION = "overlay_y_fraction"
