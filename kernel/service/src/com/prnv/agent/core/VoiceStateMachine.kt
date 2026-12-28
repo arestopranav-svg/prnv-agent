@@ -82,6 +82,14 @@ internal object VoiceStateMachine {
 
     fun currentState(): State = synchronized(lock) { state }
 
+    fun currentMicOwner(): MicOwner = synchronized(lock) { micOwner }
+
+    fun isTtsActive(): Boolean = synchronized(lock) { ttsActive }
+
+    fun currentGuardUntilMs(): Long = synchronized(lock) { ttsGuardUntilMs }
+
+    fun ttsGuardRemainingMs(nowMs: Long = System.currentTimeMillis()): Long = synchronized(lock) { (ttsGuardUntilMs - nowMs).coerceAtLeast(0L) }
+
     fun isSessionActive(): Boolean = synchronized(lock) { sessionActive }
 
     fun shouldContinueFromCurrentScreen(): Boolean = synchronized(lock) { continueFromCurrentScreen }

@@ -12,9 +12,8 @@ jobs:
         with:
           distribution: temurin
           java-version: 17
-      - run: $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --list | grep platforms
       - run: chmod +x gradlew
-      - run: ./gradlew assembleDebug --stacktrace
+      - run: ./gradlew assembleDebug
       - uses: actions/upload-artifact@v4
         with:
           name: prnv-agent-debug
