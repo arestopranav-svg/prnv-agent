@@ -13,17 +13,24 @@ internal object AgentSafety {
     data class ConfirmationRequest(
         val risk: Risk,
         val title: String,
-        val body: String
+        val body: String,
+        val hardBlock: Boolean = false
     )
 
     private val deleteTerms = Regex(
-        pattern = """\b(delete|remove\s+permanently|erase|wipe|uninstall|clear\s+data|clear\s+all\s+data|factory\s+reset|delete\s+account|delete\s+chat|delete\s+message|delete\s+for\s+everyone|delete\s+photo)\b""",
+        pattern = """\b(delete|remove|remove\s+permanently|erase|wipe|uninstall|clear\s+data|clear\s+all\s+data|factory\s+reset|delete\s+account|delete\s+chat|delete\s+message|delete\s+for\s+everyone|delete\s+photo)\b""",
         option = RegexOption.IGNORE_CASE
     )
 
     // Note: intentionally does NOT match bare "send" so messaging Send is never mistaken for payment.
     private val payTerms = Regex(
-        pattern = """\b(pay|pay\s+now|make\s+payment|confirm\s+payment|complete\s+payment|upi|upi\s+pin|transfer\s+money|send\s+money|send\s+₹|send\s+rs|purchase|buy\s+now|confirm\s+purchase|place\s+order|submit\s+order|confirm\s+order|checkout|proceed\s+to\s+pay)\b""",
+        pattern = """\b(pay|pay\s+now|make\s+payment|confirm\s+payment|complete\s+payment|upi|upi\s+pin|transfer\s+money|send\s+money|send\s+₹|send\s+rs|purchase|buy|buy\s+now|buy\s+with|confirm\s+purchase|place\s+order|submit\s+order|confirm\s+order|complete\s+order|order\s+now|checkout|proceed\s+to\s+checkout|proceed\s+to\s+pay|subscribe|subscribe\s+now|confirm\s+subscription|start\s+(?:your\s+)?free\s+trial|start\s+trial|free\s+trial|try\s+(?:it\s+)?for\s+free|try\s+free)\b""",
+        option = RegexOption.IGNORE_CASE
+    )
+
+    // Buttons that MUST NEVER be auto-tapped — always stop and ask the user to tap manually.
+    private val hardBlockRemoveTerms = Regex(
+        pattern = """\bremove\b""",
         option = RegexOption.IGNORE_CASE
     )
 
@@ -70,13 +77,19 @@ internal object AgentSafety {
             isSensitiveText(node.viewIdResourceName)
     }
 
+    /** Returns true when a button/node label is a payment, purchase, trial, subscribe, or remove action that must never be auto-tapped. */
+    fun isHardBlockedLabel(value: CharSequence?): Boolean {
+        if (value.isNullOrBlank()) return false
+        return payTerms.containsMatchIn(value) || hardBlockRemoveTerms.containsMatchIn(value)
+    }
+
     fun classifyAction(
         action: GeminiClient.Action,
         currentPackage: String,
         targetNodeText: String?,
         targetNodeDesc: String?
     ): ConfirmationRequest? {
-        if (action.type in setOf("done", "wait", "back", "home", "send", "ask_user")) return null
+        if (action.type in setOf("done", "wait", "back", "home", "ask_user", "open_url")) return null
 
         if (action.type == "terminal_type") {
             return classifyTerminalCommand(action.command)
@@ -95,7 +108,8 @@ internal object AgentSafety {
                 return ConfirmationRequest(
                     risk = Risk.PAY,
                     title = "Sensitive input blocked",
-                    body = "Refused to type into a password or OTP field."
+                    body = "Refused to type into a password or OTP field.",
+                    hardBlock = true
                 )
             }
             return null
@@ -105,6 +119,17 @@ internal object AgentSafety {
             val pkg = action.pkg.lowercase()
             if (modelRisk == Risk.INSTALL || (pkg in installerPackages && installTerms.containsMatchIn(action.reason))) {
                 return buildRequest(Risk.INSTALL, action, targetNodeText, targetNodeDesc, currentPackage)
+            }
+            return null
+        }
+
+        if (action.type == "send") {
+            val nodeText = listOfNotNull(targetNodeText, targetNodeDesc)
+                .filter { it.isNotBlank() }
+                .joinToString(" ")
+            if (isHardBlockedLabel(nodeText) || isHardBlockedLabel(action.reason)) {
+                val risk = if (payTerms.containsMatchIn(nodeText) || payTerms.containsMatchIn(action.reason)) Risk.PAY else Risk.DELETE
+                return buildHardBlockRequest(risk, action, targetNodeText, targetNodeDesc, currentPackage)
             }
             return null
         }
@@ -136,25 +161,34 @@ internal object AgentSafety {
         val pkgLower = currentPackage.lowercase()
 
         var strictest = modelRisk
+        var hardBlock = false
         fun bump(candidate: Risk) {
             if (candidate.ordinal > strictest.ordinal) strictest = candidate
         }
 
-        if (deleteTerms.containsMatchIn(nodeText) || deleteTerms.containsMatchIn(action.reason)) {
+        if (hardBlockRemoveTerms.containsMatchIn(nodeText) || hardBlockRemoveTerms.containsMatchIn(action.reason)) {
+            bump(Risk.DELETE)
+            hardBlock = true
+        } else if (deleteTerms.containsMatchIn(nodeText) || deleteTerms.containsMatchIn(action.reason)) {
             bump(Risk.DELETE)
         }
         if (payTerms.containsMatchIn(nodeText) || payTerms.containsMatchIn(action.reason)) {
             bump(Risk.PAY)
+            hardBlock = true
         }
         if (pkgLower in knownPaymentPackages) {
-            // Inside a known payment app, guard taps that confirm/proceed/submit/pay/send money.
+            // Inside a known payment app, block taps that confirm/proceed/submit/pay/send money.
             val payActionInApp = Regex(
                 """\b(pay|send\s+money|proceed|confirm|continue\s+to\s+pay|transfer|buy|submit)\b""",
                 RegexOption.IGNORE_CASE
             )
             if (payActionInApp.containsMatchIn(nodeText) || payActionInApp.containsMatchIn(action.reason)) {
                 bump(Risk.PAY)
+                hardBlock = true
             }
+        }
+        if (modelRisk == Risk.PAY) {
+            hardBlock = true
         }
         if (installTerms.containsMatchIn(nodeText) ||
             (pkgLower in installerPackages && nodeText.contains("install", ignoreCase = true))
@@ -162,8 +196,39 @@ internal object AgentSafety {
             bump(Risk.INSTALL)
         }
 
-        return if (strictest == Risk.NONE) null
-        else buildRequest(strictest, action, targetNodeText, targetNodeDesc, currentPackage)
+        return when {
+            hardBlock -> buildHardBlockRequest(strictest, action, targetNodeText, targetNodeDesc, currentPackage)
+            strictest == Risk.NONE -> null
+            else -> buildRequest(strictest, action, targetNodeText, targetNodeDesc, currentPackage)
+        }
+    }
+
+    private fun buildHardBlockRequest(
+        risk: Risk,
+        action: GeminiClient.Action,
+        targetNodeText: String?,
+        targetNodeDesc: String?,
+        currentPackage: String
+    ): ConfirmationRequest {
+        val target = listOfNotNull(targetNodeText, targetNodeDesc)
+            .firstOrNull { it.isNotBlank() }
+            ?.take(80)
+            .orEmpty()
+        val label = when {
+            target.isNotBlank() -> "\"$target\""
+            action.reason.isNotBlank() -> "\"${action.reason.take(80)}\""
+            else -> "this ${if (risk == Risk.PAY) "payment" else "destructive"} button"
+        }
+        val body = buildString {
+            append("Blocked $label for your safety. Please tap it manually if you want to proceed.")
+            if (currentPackage.isNotBlank()) append("\nApp: $currentPackage")
+        }
+        return ConfirmationRequest(
+            risk = risk,
+            title = "Action blocked — manual tap required",
+            body = body,
+            hardBlock = true
+        )
     }
 
     private fun buildRequest(

@@ -17,6 +17,7 @@ import android.content.res.Configuration
 import android.graphics.Rect
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
+import android.net.Uri
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
@@ -163,10 +164,10 @@ class PrnvForeground : Service() {
             !startVoice && initialCommand.isEmpty() -> {
                 failEarly(getString(R.string.error_no_command)); return START_NOT_STICKY
             }
-            config.apiKey.isEmpty() -> {
+            !config.hasAnyApiKey() -> {
                 failEarly(getString(R.string.error_no_key)); return START_NOT_STICKY
             }
-            config.model.isEmpty() -> {
+            buildProviderList().none { it.model.isNotBlank() } -> {
                 failEarly(getString(R.string.error_no_model)); return START_NOT_STICKY
             }
             !hasNetwork() -> {
@@ -202,7 +203,21 @@ class PrnvForeground : Service() {
         isVoiceSession = startVoice
         voiceController = VoiceController(this)
         speaker = AgentSpeaker(this)
+        if (wakeTriggered) {
+            VoiceDebugLog.startSession("WAKE", forceNew = false)
+        } else {
+            VoiceDebugLog.startSession("MANUAL", forceNew = true)
+        }
+        val wakeServiceWasActive = WakeWordService.active != null
+        VoiceDebugLog.event(
+            "fg_start",
+            "fromWake=$wakeTriggered startVoice=$startVoice wakeSvcActive=$wakeServiceWasActive ttsActive=${VoiceStateMachine.isTtsActive()} guardRemainMs=${VoiceStateMachine.ttsGuardRemainingMs()} micOwner=${VoiceStateMachine.currentMicOwner()} apiKeySet=${config.apiKey.isNotEmpty()} netOk=${hasNetwork()}"
+        )
         WakeWordService.pauseIfRunning(this)
+        VoiceDebugLog.event(
+            "fg_after_wake_pause",
+            "micOwner=${VoiceStateMachine.currentMicOwner()} ttsActive=${VoiceStateMachine.isTtsActive()} guardRemainMs=${VoiceStateMachine.ttsGuardRemainingMs()}"
+        )
         VoiceStateMachine.startSession()
         VoiceStateMachine.setContinueFromCurrentScreen(startVoice)
 
@@ -309,6 +324,8 @@ class PrnvForeground : Service() {
         sessionJob = serviceScope.launch {
             if (!voiceController.isAvailable()) {
                 val msg = getString(R.string.voice_not_available)
+                VoiceDebugLog.setLastError(msg)
+                VoiceDebugLog.event("listen_unavailable", msg)
                 speakIfAllowed(msg)
                 end(msg, showToast = true)
                 return@launch
@@ -316,21 +333,33 @@ class PrnvForeground : Service() {
             VoiceStateMachine.transitionTo(VoiceStateMachine.State.LISTENING_COMMAND)
             VoiceStateMachine.clearTranscript()
             updateStatus("Listening…")
+            VoiceDebugLog.event(
+                "listen_begin",
+                "timeoutMs=$timeoutMs wakeTriggered=$wakeTriggered micOwner=${VoiceStateMachine.currentMicOwner()} ttsActive=${VoiceStateMachine.isTtsActive()} guardRemainMs=${VoiceStateMachine.ttsGuardRemainingMs()}"
+            )
 
             val result = listenOnce(timeoutMs)
-            if (!isActive || ending || active !== this@PrnvForeground) return@launch
+            if (!isActive || ending || active !== this@PrnvForeground) {
+                VoiceDebugLog.event("listen_aborted_inactive", "isActive=$isActive ending=$ending")
+                return@launch
+            }
 
             when (result) {
                 is ListenResult.Spoken -> {
                     unclearFailures = 0
                     val stopWord = VoiceController.classifyStopWord(result.text)
+                    VoiceDebugLog.event("listen_result", "kind=Spoken conf=${result.confidence} raw=\"${result.text}\" stopWord=$stopWord")
                     if (stopWord == VoiceController.StopWord.SLEEP || stopWord == VoiceController.StopWord.STOP) {
+                        VoiceDebugLog.setParserResult("stop_word:$stopWord")
                         end(getString(R.string.status_stopped), silent = wakeTriggered && result.text.isBlank())
                         return@launch
                     }
                     val cleaned = VoiceController.stripLeadingWakeWord(result.text)
+                    VoiceDebugLog.event("strip_wake", "raw=\"${result.text}\" cleaned=\"$cleaned\" isBlank=${cleaned.isBlank()}")
                     if (cleaned.isBlank()) {
-                        handleUnclearAndRetry()
+                        VoiceDebugLog.setParserResult("strip_wake->BLANK (from \"${result.text}\")")
+                        VoiceDebugLog.setLastError("stripLeadingWakeWord returned blank")
+                        handleUnclearAndRetry("stripLeadingWakeWord_blank")
                         return@launch
                     }
                     VoiceStateMachine.setLiveTranscript(cleaned)
@@ -338,6 +367,7 @@ class PrnvForeground : Service() {
                     startCommandTask(cleaned, continueFromCurrent = VoiceStateMachine.shouldContinueFromCurrentScreen())
                 }
                 is ListenResult.Timeout -> {
+                    VoiceDebugLog.event("listen_result", "kind=Timeout timeoutMs=$timeoutMs wakeTriggered=$wakeTriggered")
                     if (wakeTriggered) {
                         // Silent return to wake word listening after 5 s of silence following "Yes boss".
                         end(reason = null, showToast = false, bringAppForward = false, keepReport = true)
@@ -345,8 +375,14 @@ class PrnvForeground : Service() {
                         end("Session ended (idle).", bringAppForward = false, keepReport = true)
                     }
                 }
-                is ListenResult.Unclear -> handleUnclearAndRetry()
+                is ListenResult.Unclear -> {
+                    VoiceDebugLog.event("listen_result", "kind=Unclear reason=\"${result.reason}\"")
+                    VoiceDebugLog.setLastError("Unclear: ${result.reason}")
+                    handleUnclearAndRetry(result.reason)
+                }
                 is ListenResult.Fatal -> {
+                    VoiceDebugLog.event("listen_result", "kind=Fatal reason=\"${result.reason}\"")
+                    VoiceDebugLog.setLastError("Fatal: ${result.reason}")
                     speakIfAllowed(result.reason)
                     end(result.reason, showToast = true)
                 }
@@ -354,8 +390,13 @@ class PrnvForeground : Service() {
         }
     }
 
-    private suspend fun handleUnclearAndRetry() {
+    private suspend fun handleUnclearAndRetry(cause: String = "unspecified") {
         unclearFailures++
+        VoiceDebugLog.event(
+            "unclear_retry",
+            "cause=\"$cause\" attempt=$unclearFailures/${AgentConstants.MAX_UNCLEAR_SPEECH_FAILURES} wakeTriggered=$wakeTriggered backoffMs=${voiceController.currentBackoffMs()}"
+        )
+        VoiceDebugLog.setActionResult("did_not_understand (cause=$cause)")
         if (unclearFailures >= AgentConstants.MAX_UNCLEAR_SPEECH_FAILURES) {
             val msg = "Ended voice session after ${AgentConstants.MAX_UNCLEAR_SPEECH_FAILURES} unclear attempts."
             updateStatus(msg, dotColor = 0xffffb74d.toInt())
@@ -458,6 +499,10 @@ class PrnvForeground : Service() {
             override fun onFatalError(reason: String) {
                 if (!deferred.isCompleted) deferred.complete(ListenResult.Fatal(reason))
             }
+
+            override fun onStatusNotice(message: String) {
+                updateStatus(message, dotColor = 0xffffb74d.toInt())
+            }
         })
         return try {
             withTimeoutOrNull(timeoutMs) { deferred.await() } ?: ListenResult.Timeout
@@ -478,7 +523,7 @@ class PrnvForeground : Service() {
         if (isVoiceSession) startParallelTaskListener()
 
         taskJob = serviceScope.launch {
-            runLoop(command, config.apiKey, config.model, continueFromCurrent)
+            runLoop(command, buildProviderList(), continueFromCurrent)
             if (!isActive || ending || active !== this@PrnvForeground) return@launch
 
             val nextQueued = VoiceStateMachine.dequeueCommand()
@@ -574,12 +619,24 @@ class PrnvForeground : Service() {
         }
     }
 
+    private fun buildProviderList(): List<GeminiGate.ProviderConfig> = listOfNotNull(
+        config.apiKey.takeIf { it.isNotBlank() }?.let {
+            GeminiGate.ProviderConfig(GeminiGate.AiProvider.GEMINI, it, config.model)
+        },
+        config.groqApiKey.takeIf { it.isNotBlank() }?.let {
+            GeminiGate.ProviderConfig(GeminiGate.AiProvider.GROQ, it, config.groqModel)
+        },
+        config.openRouterApiKey.takeIf { it.isNotBlank() }?.let {
+            GeminiGate.ProviderConfig(GeminiGate.AiProvider.OPENROUTER, it, config.openRouterModel)
+        }
+    )
+
     private suspend fun runLoop(
         command: String,
-        apiKey: String,
-        model: String,
+        providers: List<GeminiGate.ProviderConfig>,
         continueFromCurrent: Boolean
     ) {
+        gate.resetSessionProvider(providers)
         val history = mutableListOf<String>()
         val plainSteps = mutableListOf<String>()
         val findings = mutableListOf<String>()
@@ -590,22 +647,69 @@ class PrnvForeground : Service() {
         var lastTree = PrnvWindows.TreeSnapshot("", "{\"pkg\":\"\",\"nodes\":[]}", "", emptyList(), 0, isSparse = true)
         var lastScreenshot: String? = null
         var currentCommand = command
+        val loopGuard = AgentLoopGuard()
+        var pendingLoopDirective = ""
+        var skipGoHome = false
 
         try {
+            // Local URL fast path: detect http/https URL before calling the model.
+            when (val urlIntent = UrlHelper.detectPreLoopUrl(currentCommand)) {
+                is UrlHelper.PreLoopUrlIntent.OpenAndFinish -> {
+                    val safeHost = UrlHelper.safeUrlForLog(urlIntent.url)
+                    Log.i(AgentConstants.LOG_TAG, "fast_path=open_url mode=finish target=$safeHost")
+                    VoiceDebugLog.setParserResult("fast_path=open_url($safeHost)")
+                    val launch = openUrl(urlIntent.url)
+                    history.add("open_url($safeHost) -> ${launch.resultCode}")
+                    if (launch.ok) {
+                        addPlainStep(plainSteps, "Opened $safeHost")
+                        addFinding(findings, "Opened $safeHost in browser.")
+                        completeTask(currentCommand, buildLocalReport("Opened $safeHost.", findings, plainSteps, problems), "Opened $safeHost")
+                    } else {
+                        addProblem(problems, launch.userMessage)
+                        speakIfAllowed(launch.userMessage)
+                        completeTask(currentCommand, buildLocalReport(launch.userMessage, findings, plainSteps, problems), "Could not open link")
+                    }
+                    return
+                }
+                is UrlHelper.PreLoopUrlIntent.OpenAndContinue -> {
+                    val safeHost = UrlHelper.safeUrlForLog(urlIntent.url)
+                    Log.i(AgentConstants.LOG_TAG, "fast_path=open_url mode=continue target=$safeHost")
+                    VoiceDebugLog.setParserResult("fast_path=open_url_continue($safeHost)")
+                    val launch = openUrl(urlIntent.url)
+                    if (!launch.ok) {
+                        history.add("open_url($safeHost) -> ${launch.resultCode} (failed; do NOT type URL in address bar)")
+                        addProblem(problems, launch.userMessage)
+                        speakIfAllowed(launch.userMessage)
+                        completeTask(currentCommand, buildLocalReport(launch.userMessage, findings, plainSteps, problems), "Could not open link")
+                        return
+                    }
+                    history.add("Pre-loop opened $safeHost directly (${launch.resultCode}). The URL is already open in the browser; do not reopen it or type it in the address bar.")
+                    addPlainStep(plainSteps, "Opened $safeHost")
+                    addFinding(findings, "$safeHost is already open in browser.")
+                    skipGoHome = true
+                }
+                null -> Unit
+            }
+
             // Local fast path: pure "wait Xs" or "open <app>" commands skip Gemini entirely.
-            when (val fast = AppLauncherCache.parseFastCommand(currentCommand)) {
+            when (val fast = if (skipGoHome) null else AppLauncherCache.parseFastCommand(currentCommand)) {
                 is AppLauncherCache.FastCommand.Wait -> {
                     val sec = fast.seconds
                     Log.i(AgentConstants.LOG_TAG, "fast_path=wait sec=$sec")
+                    VoiceDebugLog.setParserResult("fast_path=wait(${sec}s)")
+                    VoiceDebugLog.event("fast_path", "kind=wait sec=$sec")
                     GeminiGate.countdownDelay(sec * 1_000L) { secLeft ->
                         updateStatus("Waiting ${secLeft}s", dotColor = 0xffffb74d.toInt())
                     }
                     addPlainStep(plainSteps, "Waited ${sec}s")
+                    VoiceDebugLog.setActionResult("ok:wait(${sec}s)")
                     completeTask(currentCommand, buildLocalReport("Waited ${sec} seconds.", findings, plainSteps, problems), "Waited ${sec}s")
                     return
                 }
                 is AppLauncherCache.FastCommand.OpenApp -> {
                     Log.i(AgentConstants.LOG_TAG, "fast_path=open_app")
+                    VoiceDebugLog.setParserResult("fast_path=open_app(${fast.target})")
+                    VoiceDebugLog.event("fast_path", "kind=open_app target=\"${fast.target}\"")
                     if (!continueFromCurrent && ax.rootInActiveWindow?.packageName?.toString() == AgentConstants.OWN_PACKAGE) {
                         ax.performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME)
                         waitForPackageLeave(AgentConstants.OWN_PACKAGE, AgentConstants.TAP_TREE_POLL_MAX_MS)
@@ -614,6 +718,8 @@ class PrnvForeground : Service() {
                     val openResult = openApp(fast.target, g)
                     val entry = appCache.resolve(fast.target)
                     val appName = entry?.label ?: fast.target
+                    VoiceDebugLog.setActionResult("open_app($appName)->$openResult")
+                    VoiceDebugLog.event("open_app_result", "target=\"$appName\" result=$openResult")
                     if (openResult.startsWith("ok")) {
                         addPlainStep(plainSteps, "Opened $appName")
                         addFinding(findings, "$appName is now open.")
@@ -625,11 +731,14 @@ class PrnvForeground : Service() {
                     }
                     return
                 }
-                null -> Unit
+                null -> {
+                    VoiceDebugLog.setParserResult("fast_path=null -> gemini_fallback")
+                    VoiceDebugLog.event("fast_path", "kind=null cmd=\"$currentCommand\"")
+                }
             }
 
-            // Leave PRNV Agent ONLY when starting fresh (never on follow-up live session commands).
-            if (!continueFromCurrent && ax.rootInActiveWindow?.packageName?.toString() == AgentConstants.OWN_PACKAGE) {
+            // Leave PRNV Agent ONLY when starting fresh (never on follow-up live session commands or after opening a URL).
+            if (!continueFromCurrent && !skipGoHome && ax.rootInActiveWindow?.packageName?.toString() == AgentConstants.OWN_PACKAGE) {
                 updateStatus("Going to Home screen…")
                 ax.performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME)
                 waitForPackageLeave(AgentConstants.OWN_PACKAGE, AgentConstants.TAP_TREE_POLL_MAX_MS)
@@ -684,15 +793,19 @@ class PrnvForeground : Service() {
                 lastTreeHash = tree.treeHash
                 val modeTag = if (screenshotBase64 != null) "tree+image" else "tree"
                 Log.i(AgentConstants.LOG_TAG, "step=$step call mode=$modeTag nodes=${tree.nodes.size}")
-                updateStatus("Step $step/${AgentConstants.MAX_STEPS}: thinking ($modeTag)…")
+                updateStatus("Step $step/${AgentConstants.MAX_STEPS} (${gate.activeProviderLabel()}): thinking ($modeTag)…")
 
-                val sessionContext = if (isVoiceSession || VoiceStateMachine.shouldContinueFromCurrentScreen()) {
+                val baseSessionContext = if (isVoiceSession || VoiceStateMachine.shouldContinueFromCurrentScreen()) {
                     VoiceStateMachine.formatSessionContext(tree.currentPackage)
                 } else ""
+                val sessionContext = buildString {
+                    if (baseSessionContext.isNotBlank()) appendLine(baseSessionContext)
+                    if (pendingLoopDirective.isNotBlank()) append(pendingLoopDirective)
+                }.trim()
+                pendingLoopDirective = ""
 
                 val outcome = gate.callTurn(
-                    apiKey = apiKey,
-                    model = model,
+                    providers = providers,
                     command = currentCommand,
                     screenshotBase64 = screenshotBase64,
                     treeSummary = tree.summaryJson,
@@ -735,8 +848,7 @@ class PrnvForeground : Service() {
                         val batchOutcome = executeBatch(
                             step = step,
                             command = currentCommand,
-                            apiKey = apiKey,
-                            model = model,
+                            providers = providers,
                             actions = actions,
                             topReport = response.report,
                             tree = tree,
@@ -746,13 +858,17 @@ class PrnvForeground : Service() {
                             history = history,
                             plainSteps = plainSteps,
                             problems = problems,
-                            hideOnceForBatch = shouldHideOnce
+                            hideOnceForBatch = shouldHideOnce,
+                            loopGuard = loopGuard
                         )
                         if (batchOutcome.updatedCommand != null) {
                             currentCommand = batchOutcome.updatedCommand
                         }
                         if (batchOutcome.forceScreenshotNext) {
                             forceScreenshotNext = true
+                        }
+                        if (batchOutcome.loopDirective.isNotBlank()) {
+                            pendingLoopDirective = batchOutcome.loopDirective
                         }
                         if (batchOutcome.stopLoop) return
                     }
@@ -761,8 +877,7 @@ class PrnvForeground : Service() {
 
             addProblem(problems, getString(R.string.status_max_steps))
             val maxStepsReport = maybeEnhanceReport(
-                apiKey = apiKey,
-                model = model,
+                providers = providers,
                 command = currentCommand,
                 draft = buildLocalReport(getString(R.string.status_max_steps), findings, plainSteps, problems),
                 findings = findings,
@@ -785,14 +900,14 @@ class PrnvForeground : Service() {
     private data class BatchOutcome(
         val stopLoop: Boolean,
         val updatedCommand: String? = null,
-        val forceScreenshotNext: Boolean = false
+        val forceScreenshotNext: Boolean = false,
+        val loopDirective: String = ""
     )
 
     private suspend fun executeBatch(
         step: Int,
         command: String,
-        apiKey: String,
-        model: String,
+        providers: List<GeminiGate.ProviderConfig>,
         actions: List<GeminiClient.Action>,
         topReport: String,
         tree: PrnvWindows.TreeSnapshot,
@@ -802,7 +917,8 @@ class PrnvForeground : Service() {
         history: MutableList<String>,
         plainSteps: MutableList<String>,
         problems: MutableList<String>,
-        hideOnceForBatch: Boolean
+        hideOnceForBatch: Boolean,
+        loopGuard: AgentLoopGuard
     ): BatchOutcome {
         var overlaysHidden = false
         var forceScreenshotNext = false
@@ -817,12 +933,10 @@ class PrnvForeground : Service() {
             for ((idx, action) in actions.withIndex()) {
                 if (!serviceScope.isActive || active !== this) return BatchOutcome(true)
 
-                if (idx > 0) {
-                    val livePkg = ax.currentForegroundPackage()
-                    if (expectedPkg.isNotBlank() && livePkg.isNotBlank() && livePkg != expectedPkg) {
-                        history.add("batch_aborted(foreground_app_changed)")
-                        return BatchOutcome(false)
-                    }
+                val liveTree = if (idx == 0) tree else ax.dumpTreeSummary()
+                if (idx > 0 && expectedPkg.isNotBlank() && liveTree.currentPackage.isNotBlank() && liveTree.currentPackage != expectedPkg) {
+                    history.add("batch_aborted(foreground_app_changed)")
+                    return BatchOutcome(false)
                 }
 
                 if (action.type == "done") {
@@ -830,8 +944,7 @@ class PrnvForeground : Service() {
                     overlaysHidden = false
                     val draft = topReport.ifBlank { action.reason }
                     val finalReport = maybeEnhanceReport(
-                        apiKey = apiKey,
-                        model = model,
+                        providers = providers,
                         command = command,
                         draft = draft.ifBlank { buildLocalReport("Completed.", findings, plainSteps, problems) },
                         findings = findings,
@@ -864,6 +977,14 @@ class PrnvForeground : Service() {
                 }
 
                 if (action.type == "wait") {
+                    when (val loopCheck = loopGuard.checkAndRecord(liveTree.treeHash, action, null, null)) {
+                        is AgentLoopGuard.CheckResult.Block -> {
+                            restoreOverlaysIfHidden(overlaysHidden)
+                            overlaysHidden = false
+                            return handleLoopBlock(command, loopCheck, loopGuard, history, findings, plainSteps, problems)
+                        }
+                        AgentLoopGuard.CheckResult.Allow -> Unit
+                    }
                     restoreOverlaysIfHidden(overlaysHidden)
                     overlaysHidden = false
                     val clampedSec = action.waitSeconds.coerceIn(
@@ -878,22 +999,34 @@ class PrnvForeground : Service() {
                     return BatchOutcome(false)
                 }
 
-                val targetNode = resolveTargetNode(action, tree)
+                val targetNode = resolveTargetNode(action, liveTree)
+                val tapPixels = resolveTapPixels(action, targetNode)
+                val screenArea = screen.width().toLong() * screen.height().toLong()
+                val safetyNodeText = if (action.type == "tap" || action.type == "send") {
+                    liveTree.collectSafetyLabelsAt(
+                        target = targetNode,
+                        xPx = tapPixels?.first ?: -1,
+                        yPx = tapPixels?.second ?: -1,
+                        screenArea = screenArea
+                    )
+                } else {
+                    targetNode?.text
+                }
                 val confirm = AgentSafety.classifyAction(
                     action = action,
-                    currentPackage = tree.currentPackage,
-                    targetNodeText = targetNode?.text,
+                    currentPackage = liveTree.currentPackage,
+                    targetNodeText = safetyNodeText,
                     targetNodeDesc = targetNode?.desc
                 )
                 if (confirm != null) {
                     restoreOverlaysIfHidden(overlaysHidden)
                     overlaysHidden = false
 
-                    if (confirm.title.contains("blocked", ignoreCase = true)) {
+                    if (confirm.hardBlock) {
                         addProblem(problems, confirm.body)
                         speakIfAllowed(confirm.body)
-                        history.add("${action.summary()} -> sensitive_blocked")
-                        completeTask(command, buildLocalReport(confirm.body, findings, plainSteps, problems), confirm.body)
+                        history.add("${action.summary()} -> safety_blocked")
+                        completeTask(command, buildLocalReport(confirm.body, findings, plainSteps, problems), confirm.title)
                         return BatchOutcome(true)
                     }
 
@@ -914,13 +1047,33 @@ class PrnvForeground : Service() {
                     }
                 }
 
+                when (val loopCheck = loopGuard.checkAndRecord(liveTree.treeHash, action, targetNode, tapPixels)) {
+                    is AgentLoopGuard.CheckResult.Block -> {
+                        restoreOverlaysIfHidden(overlaysHidden)
+                        overlaysHidden = false
+                        return handleLoopBlock(command, loopCheck, loopGuard, history, findings, plainSteps, problems)
+                    }
+                    AgentLoopGuard.CheckResult.Allow -> Unit
+                }
+
                 val liveLabel = describeAction(action, targetNode)
                 updateStatus(liveLabel)
                 Log.i(AgentConstants.LOG_TAG, "step=$step action=${action.type} batch=${idx + 1}/${actions.size}")
                 val result = executeSingleAction(action, targetNode, problems)
                 history.add("${action.summary()} -> $result")
                 if (result.startsWith("ok")) addPlainStep(plainSteps, liveLabel)
-                if (action.type == "terminal_type") forceScreenshotNext = true
+                if (action.type == "terminal_type" || action.type == "open_url") forceScreenshotNext = true
+
+                if (result.startsWith("safety_blocked")) {
+                    restoreOverlaysIfHidden(overlaysHidden)
+                    overlaysHidden = false
+                    val blockedLabel = result.substringAfter(':', missingDelimiterValue = "").ifBlank { "this button" }
+                    val msg = "Blocked \"$blockedLabel\" for your safety. Please tap it manually if you want to proceed."
+                    addProblem(problems, msg)
+                    speakIfAllowed(msg)
+                    completeTask(command, buildLocalReport(msg, findings, plainSteps, problems), "Manual tap required")
+                    return BatchOutcome(true)
+                }
 
                 if (result == "sensitive_blocked") {
                     restoreOverlaysIfHidden(overlaysHidden)
@@ -935,12 +1088,14 @@ class PrnvForeground : Service() {
                     result.startsWith("type_failed") ||
                     result.startsWith("terminal_failed") ||
                     result.startsWith("open_app_failed") ||
+                    result.startsWith("open_url_failed") ||
+                    result.startsWith("open_url_rejected") ||
                     result.startsWith("swipe_failed") ||
-                    action.type in setOf("open_app", "terminal_type", "send", "back", "home")
+                    action.type in setOf("open_app", "open_url", "terminal_type", "send", "back", "home")
 
                 if (abortBatch) {
                     if (action.type in setOf("back", "home") && result.startsWith("ok")) {
-                        waitForTreeChange(tree.treeHash)
+                        waitForTreeChange(liveTree.treeHash)
                     }
                     return BatchOutcome(false, forceScreenshotNext = forceScreenshotNext)
                 }
@@ -948,7 +1103,7 @@ class PrnvForeground : Service() {
                 if (idx < actions.lastIndex) {
                     delay(AgentConstants.BATCH_ACTION_SETTLE_MS)
                 } else if (action.type in setOf("tap", "swipe")) {
-                    waitForTreeChange(tree.treeHash)
+                    waitForTreeChange(liveTree.treeHash)
                 }
             }
         } finally {
@@ -1073,12 +1228,46 @@ class PrnvForeground : Service() {
         }
     }
 
+    private fun handleLoopBlock(
+        command: String,
+        block: AgentLoopGuard.CheckResult.Block,
+        loopGuard: AgentLoopGuard,
+        history: MutableList<String>,
+        findings: MutableList<String>,
+        plainSteps: MutableList<String>,
+        problems: MutableList<String>
+    ): BatchOutcome {
+        val entry = "LOOP_BLOCKED(${block.safeDescription}) on unchanged screen (already executed ${block.executionCount} times; block ${block.totalBlocks}/${AgentConstants.LOOP_MAX_BLOCKED_ATTEMPTS}). Rest of batch skipped. Choose a DIFFERENT element, call back, or call done and report what is stuck."
+        history.add(entry)
+        Log.i(AgentConstants.LOG_TAG, "loop_blocked count=${block.executionCount} totalBlocks=${block.totalBlocks}")
+        if (block.shouldStop) {
+            val stuckMsg = "Stopped: agent got stuck repeating ${loopGuard.stuckSummary()} on an unchanged screen (${block.totalBlocks} blocked attempts)."
+            addProblem(problems, stuckMsg)
+            completeTask(command, buildLocalReport(stuckMsg, findings, plainSteps, problems), "Stopped (loop detected)")
+            return BatchOutcome(stopLoop = true)
+        }
+        val directive = "LOOP GUARD: ${block.safeDescription} already ran ${block.executionCount} times on this unchanged screen and was blocked (block ${block.totalBlocks}/${AgentConstants.LOOP_MAX_BLOCKED_ATTEMPTS}). Do NOT repeat it. Choose a different element, press back, or call done and report what is stuck."
+        return BatchOutcome(stopLoop = false, forceScreenshotNext = true, loopDirective = directive)
+    }
+
+    private fun resolveTapPixels(
+        action: GeminiClient.Action,
+        targetNode: PrnvWindows.NodeSnapshot?
+    ): Pair<Int, Int>? {
+        if (action.type != "tap" && action.type != "send") return null
+        if (targetNode != null && targetNode.bounds.width() > 0 && targetNode.bounds.height() > 0) {
+            return targetNode.centerX to targetNode.centerY
+        }
+        val g = gesture ?: return null
+        return if (action.x > 0 || action.y > 0) g.toScreenPixels(action.x, action.y) else null
+    }
+
     private fun resolveTargetNode(
         action: GeminiClient.Action,
         tree: PrnvWindows.TreeSnapshot
     ): PrnvWindows.NodeSnapshot? {
-        if (action.type == "tap") {
-            if (action.index >= 0) {
+        if (action.type == "tap" || action.type == "send") {
+            if (action.type == "tap" && action.index >= 0) {
                 tree.findNodeByIndex(action.index)?.let { return it }
             }
             val g = gesture ?: return null
@@ -1128,6 +1317,11 @@ class PrnvForeground : Service() {
             "back" -> if (ax.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK)) "ok" else "back_failed"
             "home" -> if (ax.performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME)) "ok" else "home_failed"
             "open_app" -> openApp(action.pkg, g)
+            "open_url" -> {
+                val launch = openUrl(action.url)
+                if (!launch.ok) addProblem(problems, launch.userMessage)
+                launch.resultCode
+            }
             else -> "unknown"
         }
     }
@@ -1209,7 +1403,9 @@ class PrnvForeground : Service() {
         g: PrnvGesture
     ): String {
         if (targetNode != null) {
-            if (ax.clickNode(targetNode)) return "ok:node_click"
+            var blockedLabel: String? = null
+            if (ax.clickNode(targetNode) { blockedLabel = it }) return "ok:node_click"
+            if (blockedLabel != null) return "safety_blocked:$blockedLabel"
             if (g.tapPixels(targetNode.centerX, targetNode.centerY)) return "ok:node_center"
         }
         if (action.index >= 0 && action.x == 0 && action.y == 0) {
@@ -1225,10 +1421,12 @@ class PrnvForeground : Service() {
     ): String {
         val beforeText = ax.readFocusedInputText().orEmpty().ifBlank { lastTypedText }
 
-        if (ax.clickSendButton() && pollMessageSent(beforeText)) {
+        var blockedLabel: String? = null
+        if (ax.clickSendButton { blockedLabel = it } && pollMessageSent(beforeText)) {
             lastTypedText = ""
             return "ok:send_button"
         }
+        if (blockedLabel != null) return "safety_blocked:$blockedLabel"
         if (ax.triggerImeEnter() && pollMessageSent(beforeText)) {
             lastTypedText = ""
             return "ok:ime_enter"
@@ -1289,6 +1487,107 @@ class PrnvForeground : Service() {
         }
     }
 
+    private data class UrlLaunchResult(
+        val ok: Boolean,
+        val resultCode: String,
+        val userMessage: String
+    )
+
+    /**
+     * Shared launcher for both pre-loop URL detection and the model's open_url action.
+     * Validates http/https strictly, passes the exact URL untouched to Uri.parse, tries Chrome first
+     * then the default browser with FLAG_ACTIVITY_NEW_TASK, catches all failures, and verifies the
+     * browser came to the foreground (catches silent Android background activity start blocks).
+     */
+    private suspend fun openUrl(rawUrl: String): UrlLaunchResult {
+        val validation = UrlHelper.validateHttpUrl(rawUrl)
+        val safeTarget = UrlHelper.safeUrlForLog(rawUrl)
+        if (!validation.valid) {
+            Log.w(AgentConstants.LOG_TAG, "open_url rejected reason=${validation.reason} scheme=${validation.schemeHint}")
+            return UrlLaunchResult(
+                ok = false,
+                resultCode = "open_url_rejected:${validation.reason}",
+                userMessage = "Blocked URL ($safeTarget): only http and https links are allowed."
+            )
+        }
+
+        val uri = try {
+            Uri.parse(rawUrl)
+        } catch (e: Exception) {
+            Log.w(AgentConstants.LOG_TAG, "open_url parse_error target=$safeTarget err=${e.javaClass.simpleName}")
+            return UrlLaunchResult(
+                ok = false,
+                resultCode = "open_url_rejected:parse_error",
+                userMessage = "Could not parse URL ($safeTarget)."
+            )
+        }
+
+        val prevPkg = ax.currentForegroundPackage()
+        updateStatus("Opening $safeTarget")
+
+        val chromeErr = tryLaunchViewIntent(uri, AgentConstants.CHROME_PACKAGE)
+        if (chromeErr == null) {
+            if (waitForBrowserForeground(AgentConstants.CHROME_PACKAGE, prevPkg)) {
+                Log.i(AgentConstants.LOG_TAG, "open_url ok target=$safeTarget via=chrome")
+                return UrlLaunchResult(true, "ok:chrome", "Opened $safeTarget.")
+            }
+            Log.w(AgentConstants.LOG_TAG, "open_url chrome_not_foreground target=$safeTarget")
+        } else {
+            Log.w(AgentConstants.LOG_TAG, "open_url chrome_failed target=$safeTarget err=$chromeErr")
+        }
+
+        val defaultErr = tryLaunchViewIntent(uri, targetPackage = null)
+        if (defaultErr == null) {
+            if (waitForBrowserForeground(expectedPkg = null, prevPkg = prevPkg)) {
+                Log.i(AgentConstants.LOG_TAG, "open_url ok target=$safeTarget via=default_browser")
+                return UrlLaunchResult(true, "ok:default_browser", "Opened $safeTarget.")
+            }
+            Log.w(AgentConstants.LOG_TAG, "open_url default_not_foreground target=$safeTarget")
+        } else {
+            Log.w(AgentConstants.LOG_TAG, "open_url default_failed target=$safeTarget err=$defaultErr")
+        }
+
+        val failureDetail = when {
+            chromeErr == null && defaultErr == null -> "background_launch_blocked"
+            else -> "chrome=${chromeErr ?: "not_foreground"},default=${defaultErr ?: "not_foreground"}"
+        }
+        return UrlLaunchResult(
+            ok = false,
+            resultCode = "open_url_failed:$failureDetail",
+            userMessage = "Could not open $safeTarget in Chrome or the default browser ($failureDetail). Open it manually."
+        )
+    }
+
+    private fun tryLaunchViewIntent(uri: Uri, targetPackage: String?): String? {
+        return try {
+            val intent = Intent(Intent.ACTION_VIEW, uri).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                if (targetPackage != null) setPackage(targetPackage)
+            }
+            ax.startActivity(intent)
+            null
+        } catch (e: Exception) {
+            e.javaClass.simpleName
+        }
+    }
+
+    private suspend fun waitForBrowserForeground(expectedPkg: String?, prevPkg: String): Boolean {
+        var elapsed = 0L
+        while (elapsed <= AgentConstants.APP_OPEN_POLL_MAX_MS) {
+            val fg = ax.currentForegroundPackage()
+            val matched = when {
+                expectedPkg != null -> fg.equals(expectedPkg, ignoreCase = true)
+                fg.isBlank() || fg == AgentConstants.OWN_PACKAGE -> false
+                prevPkg.isBlank() || fg != prevPkg -> true
+                else -> UrlHelper.isLikelyBrowserPackage(fg)
+            }
+            if (matched) return true
+            delay(AgentConstants.APP_OPEN_POLL_INTERVAL_MS)
+            elapsed += AgentConstants.APP_OPEN_POLL_INTERVAL_MS
+        }
+        return false
+    }
+
     private suspend fun waitForAppWindow(targetPkg: String): Boolean {
         var elapsed = 0L
         while (elapsed <= AgentConstants.APP_OPEN_POLL_MAX_MS) {
@@ -1324,6 +1623,7 @@ class PrnvForeground : Service() {
         val reason = action.reason.trim()
         return when (action.type) {
             "open_app" -> "Opening ${appCache.resolve(action.pkg)?.label ?: action.pkg}"
+            "open_url" -> "Opening ${UrlHelper.safeUrlForLog(action.url)}"
             "terminal_type" -> "Running terminal command"
             "ask_user" -> "Asking question"
             "tap" -> {
@@ -1384,8 +1684,7 @@ class PrnvForeground : Service() {
     }
 
     private suspend fun maybeEnhanceReport(
-        apiKey: String,
-        model: String,
+        providers: List<GeminiGate.ProviderConfig>,
         command: String,
         draft: String,
         findings: List<String>,
@@ -1395,10 +1694,9 @@ class PrnvForeground : Service() {
     ): String {
         val uniqueFindings = ReportSanitizer.capFindings(findings)
         if (!isReportTooShort(draft, command)) return ReportSanitizer.sanitizeReport(draft)
-        updateStatus("Writing detailed report…")
+        updateStatus("Writing detailed report (${gate.activeProviderLabel()})…")
         val rewritten = gate.rewriteReport(
-            apiKey = apiKey,
-            model = model,
+            providers = providers,
             command = command,
             draftReport = draft,
             findings = uniqueFindings,
@@ -1507,6 +1805,7 @@ class PrnvForeground : Service() {
             VoiceStateMachine.transitionTo(VoiceStateMachine.State.IDLE)
         }
         Log.i(AgentConstants.LOG_TAG, "session_end")
+        VoiceDebugLog.event("session_end", "reason=\"${reason.orEmpty()}\" silent=$silent keepReport=$keepReport")
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
     }

@@ -322,6 +322,69 @@ class PrnvWindows : AccessibilityService() {
                 .filter { it.bounds.contains(xPx, yPx) && (it.clickable || it.label().isNotBlank() || it.editable) }
                 .minByOrNull { (it.bounds.width().toLong() * it.bounds.height().toLong()).coerceAtLeast(1L) }
         }
+
+        /**
+         * Collects readable labels (text + contentDescription) for safety checks on a target node or tap point:
+         * the target node itself, non-huge overlapping nodes containing (xPx, yPx), immediate descendants,
+         * and up to 4 clickable ancestor nodes (matching clickNode traversal).
+         */
+        fun collectSafetyLabelsAt(
+            target: NodeSnapshot?,
+            xPx: Int,
+            yPx: Int,
+            screenArea: Long
+        ): String {
+            val parts = LinkedHashSet<String>()
+            fun addLabel(value: CharSequence?) {
+                val clean = value?.toString()?.trim().orEmpty()
+                if (clean.isNotEmpty()) parts.add(clean)
+            }
+            fun collectSubtreeLabels(raw: AccessibilityNodeInfo?, maxVisits: Int = 12) {
+                if (raw == null) return
+                val q = ArrayDeque<AccessibilityNodeInfo>()
+                q.add(raw)
+                var visited = 0
+                while (q.isNotEmpty() && visited < maxVisits) {
+                    val n = q.removeFirst()
+                    visited++
+                    addLabel(n.text)
+                    addLabel(n.contentDescription)
+                    for (i in 0 until n.childCount) {
+                        n.getChild(i)?.let(q::addLast)
+                    }
+                }
+            }
+            if (target != null) {
+                addLabel(target.text)
+                addLabel(target.desc)
+                target.node?.let { raw ->
+                    runCatching {
+                        collectSubtreeLabels(raw)
+                        var parent = raw.parent
+                        var depth = 0
+                        while (parent != null && depth < 4) {
+                            addLabel(parent.text)
+                            addLabel(parent.contentDescription)
+                            if (parent.isClickable) collectSubtreeLabels(parent, maxVisits = 8)
+                            parent = parent.parent
+                            depth++
+                        }
+                    }
+                }
+            }
+            if (xPx >= 0 && yPx >= 0) {
+                val maxContainerArea = if (screenArea > 0L) screenArea / 4L else Long.MAX_VALUE
+                for (n in nodes) {
+                    if (!n.bounds.contains(xPx, yPx)) continue
+                    val area = n.bounds.width().toLong() * n.bounds.height().toLong()
+                    if (area <= maxContainerArea || n === target) {
+                        addLabel(n.text)
+                        addLabel(n.desc)
+                    }
+                }
+            }
+            return parts.joinToString(" ")
+        }
     }
 
     private fun activeAppRoot(): AccessibilityNodeInfo? {
@@ -460,13 +523,23 @@ class PrnvWindows : AccessibilityService() {
     }
 
     /** Clicks the given node or walks up to a clickable parent using ACTION_CLICK. */
-    fun clickNode(snapshot: NodeSnapshot): Boolean {
+    fun clickNode(snapshot: NodeSnapshot, onBlocked: (String) -> Unit = {}): Boolean {
         val raw = snapshot.node ?: return false
         if (!runCatching { raw.refresh() }.getOrDefault(false)) return false
+        val selfLabel = listOfNotNull(raw.text?.toString(), raw.contentDescription?.toString()).joinToString(" ")
+        if (AgentSafety.isHardBlockedLabel(selfLabel)) {
+            onBlocked(selfLabel.take(80))
+            return false
+        }
         var current: AccessibilityNodeInfo? = raw
         var depth = 0
         while (current != null && depth <= 4) {
             if (current.isClickable && current.isEnabled) {
+                val parentLabel = listOfNotNull(current.text?.toString(), current.contentDescription?.toString()).joinToString(" ")
+                if (AgentSafety.isHardBlockedLabel(parentLabel)) {
+                    onBlocked(parentLabel.take(80))
+                    return false
+                }
                 if (current.performAction(AccessibilityNodeInfo.ACTION_CLICK)) return true
             }
             current = current.parent
@@ -554,7 +627,7 @@ class PrnvWindows : AccessibilityService() {
     }
 
     /** Finds and clicks the Send button in the current non-agent window via ACTION_CLICK. */
-    fun clickSendButton(): Boolean {
+    fun clickSendButton(onBlocked: (String) -> Unit = {}): Boolean {
         val root = activeAppRoot() ?: return false
         val queue = ArrayDeque<AccessibilityNodeInfo>()
         queue.add(root)
@@ -587,10 +660,20 @@ class PrnvWindows : AccessibilityService() {
         }
 
         val target = best ?: return false
+        val targetLabel = listOfNotNull(target.text?.toString(), target.contentDescription?.toString()).joinToString(" ")
+        if (AgentSafety.isHardBlockedLabel(targetLabel)) {
+            onBlocked(targetLabel.take(80))
+            return false
+        }
         var current: AccessibilityNodeInfo? = target
         var depth = 0
         while (current != null && depth <= 4) {
             if (current.isClickable && current.isEnabled) {
+                val parentLabel = listOfNotNull(current.text?.toString(), current.contentDescription?.toString()).joinToString(" ")
+                if (AgentSafety.isHardBlockedLabel(parentLabel)) {
+                    onBlocked(parentLabel.take(80))
+                    return false
+                }
                 if (current.performAction(AccessibilityNodeInfo.ACTION_CLICK)) return true
             }
             current = current.parent

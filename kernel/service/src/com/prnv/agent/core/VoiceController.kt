@@ -25,6 +25,7 @@ internal class VoiceController(private val context: Context) {
         fun onRmsLevel(normalized: Float)
         fun onUnclearSpeech(reason: String)
         fun onFatalError(reason: String)
+        fun onStatusNotice(message: String) = Unit
     }
 
     private val main = Handler(Looper.getMainLooper())
@@ -33,13 +34,20 @@ internal class VoiceController(private val context: Context) {
     private var activeCallback: Callback? = null
     private var retryBackoffMs = AgentConstants.SPEECH_RETRY_BACKOFF_MIN_MS
     private var lastPartialText = ""
+    private var pendingStartRunnable: Runnable? = null
+
+    @Volatile
+    private var sessionToken = 0
 
     fun isAvailable(): Boolean = runCatching {
         SpeechRecognizer.isRecognitionAvailable(context)
     }.getOrDefault(false)
 
     fun startListening(languageTag: String, callback: Callback) {
+        val token = ++sessionToken
         main.post {
+            if (token != sessionToken) return@post
+            cancelPendingStart()
             if (!VoiceStateMachine.acquireMic(VoiceStateMachine.MicOwner.COMMAND_RECOGNIZER)) {
                 callback.onUnclearSpeech("Microphone busy")
                 return@post
@@ -49,142 +57,282 @@ internal class VoiceController(private val context: Context) {
                 callback.onFatalError("Speech recognition is not available on this phone.")
                 return@post
             }
+
+            val hadRecognizer = recognizer != null
             destroyRecognizerInternal()
             activeCallback = callback
             lastPartialText = ""
             listening = true
 
-            val rec = try {
-                SpeechRecognizer.createSpeechRecognizer(context.applicationContext)
-            } catch (e: RuntimeException) {
-                listening = false
-                VoiceStateMachine.releaseMic(VoiceStateMachine.MicOwner.COMMAND_RECOGNIZER)
-                callback.onFatalError("Could not start speech recognizer.")
-                return@post
-            }
-            recognizer = rec
-            rec.setRecognitionListener(object : RecognitionListener {
-                override fun onReadyForSpeech(params: Bundle?) {
-                    retryBackoffMs = AgentConstants.SPEECH_RETRY_BACKOFF_MIN_MS
-                    VoiceStateMachine.setRmsLevel(0.05f)
-                }
-
-                override fun onBeginningOfSpeech() = Unit
-
-                override fun onRmsChanged(rmsdB: Float) {
-                    // Android typically emits ~-2 dB (quiet) to ~10+ dB (loud).
-                    val norm = ((rmsdB + 2f) / 12f).coerceIn(0f, 1f)
-                    VoiceStateMachine.setRmsLevel(norm)
-                    activeCallback?.onRmsLevel(norm)
-                }
-
-                override fun onBufferReceived(buffer: ByteArray?) = Unit
-                override fun onEndOfSpeech() = Unit
-
-                override fun onError(error: Int) {
-                    if (!listening) return
-                    val cb = activeCallback
-                    listening = false
-                    VoiceStateMachine.setRmsLevel(0f)
-                    destroyRecognizerInternal()
-                    VoiceStateMachine.releaseMic(VoiceStateMachine.MicOwner.COMMAND_RECOGNIZER)
-
-                    Log.i(AgentConstants.LOG_TAG, "sr_error code=$error")
-                    when (error) {
-                        SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS ->
-                            cb?.onFatalError("Microphone permission denied.")
-                        SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED,
-                        SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE ->
-                            cb?.onFatalError("Selected speech language is not available offline.")
-                        SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> {
-                            retryBackoffMs = (retryBackoffMs * 2).coerceAtMost(AgentConstants.SPEECH_RETRY_BACKOFF_MAX_MS)
-                            cb?.onUnclearSpeech("Speech recognizer busy")
-                        }
-                        SpeechRecognizer.ERROR_NO_MATCH,
-                        SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> {
-                            val partial = lastPartialText.trim()
-                            lastPartialText = ""
-                            if (partial.isNotEmpty()) {
-                                cb?.onFinalTranscript(partial, -1f)
-                            } else {
-                                cb?.onUnclearSpeech("No speech matched")
-                            }
-                        }
-                        SpeechRecognizer.ERROR_NETWORK,
-                        SpeechRecognizer.ERROR_NETWORK_TIMEOUT ->
-                            cb?.onUnclearSpeech("Network error during speech recognition")
-                        else ->
-                            cb?.onUnclearSpeech("Speech error ($error)")
-                    }
-                }
-
-                override fun onResults(results: Bundle?) {
-                    if (!listening) return
-                    val cb = activeCallback
-                    listening = false
-                    VoiceStateMachine.setRmsLevel(0f)
-                    destroyRecognizerInternal()
-                    VoiceStateMachine.releaseMic(VoiceStateMachine.MicOwner.COMMAND_RECOGNIZER)
-
-                    val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION).orEmpty()
-                    val scores = results?.getFloatArray(SpeechRecognizer.CONFIDENCE_SCORES)
-                    val (topText, topConfidence) = pickBestTranscript(matches, scores, lastPartialText)
-                    lastPartialText = ""
-
-                    if (topText.isEmpty()) {
-                        cb?.onUnclearSpeech("Empty transcript")
-                    } else {
-                        cb?.onFinalTranscript(topText, topConfidence)
-                    }
-                }
-
-                override fun onPartialResults(partialResults: Bundle?) {
-                    if (!listening) return
-                    val partial = partialResults
-                        ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                        ?.firstOrNull()
-                        ?.trim()
-                        .orEmpty()
-                    if (partial.isNotEmpty()) {
-                        lastPartialText = partial
-                        activeCallback?.onPartialTranscript(partial)
-                    }
-                }
-
-                override fun onEvent(eventType: Int, params: Bundle?) = Unit
-            })
-
-            val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-                putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-                putExtra(RecognizerIntent.EXTRA_LANGUAGE, languageTag)
-                putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, languageTag)
-                putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
-                putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
-                putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
-                putExtra(
-                    RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS,
-                    AgentConstants.SPEECH_SILENCE_HINT_MS
-                )
-                putExtra(
-                    RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS,
-                    AgentConstants.SPEECH_SILENCE_HINT_MS
+            val startAction = Runnable {
+                beginAttempt(
+                    token = token,
+                    languageTag = languageTag,
+                    preferOffline = true,
+                    triedOnlineFallback = false,
+                    retriedBusyOrTimeout = false
                 )
             }
-            try {
-                rec.startListening(intent)
-            } catch (e: RuntimeException) {
-                listening = false
-                destroyRecognizerInternal()
-                VoiceStateMachine.releaseMic(VoiceStateMachine.MicOwner.COMMAND_RECOGNIZER)
-                callback.onUnclearSpeech("Could not start listening")
+            if (hadRecognizer) {
+                pendingStartRunnable = startAction
+                main.postDelayed(startAction, RECREATE_DELAY_MS)
+            } else {
+                startAction.run()
             }
         }
+    }
+
+    private fun beginAttempt(
+        token: Int,
+        languageTag: String,
+        preferOffline: Boolean,
+        triedOnlineFallback: Boolean,
+        retriedBusyOrTimeout: Boolean
+    ) {
+        pendingStartRunnable = null
+        if (token != sessionToken || !listening) return
+
+        destroyRecognizerInternal()
+        if (!VoiceStateMachine.acquireMic(VoiceStateMachine.MicOwner.COMMAND_RECOGNIZER)) {
+            val cb = activeCallback
+            listening = false
+            activeCallback = null
+            VoiceStateMachine.setRmsLevel(0f)
+            cb?.onUnclearSpeech("Microphone busy")
+            return
+        }
+
+        val rec = try {
+            SpeechRecognizer.createSpeechRecognizer(context.applicationContext)
+        } catch (_: RuntimeException) {
+            if (token != sessionToken) return
+            val cb = activeCallback
+            listening = false
+            activeCallback = null
+            VoiceStateMachine.setRmsLevel(0f)
+            VoiceStateMachine.releaseMic(VoiceStateMachine.MicOwner.COMMAND_RECOGNIZER)
+            cb?.onFatalError("Could not start speech recognizer.")
+            return
+        }
+        recognizer = rec
+        rec.setRecognitionListener(object : RecognitionListener {
+            override fun onReadyForSpeech(params: Bundle?) {
+                if (token != sessionToken || !listening) return
+                retryBackoffMs = AgentConstants.SPEECH_RETRY_BACKOFF_MIN_MS
+                VoiceStateMachine.setRmsLevel(0.05f)
+            }
+
+            override fun onBeginningOfSpeech() = Unit
+
+            override fun onRmsChanged(rmsdB: Float) {
+                if (token != sessionToken || !listening) return
+                // Android typically emits ~-2 dB (quiet) to ~10+ dB (loud).
+                val norm = ((rmsdB + 2f) / 12f).coerceIn(0f, 1f)
+                VoiceStateMachine.setRmsLevel(norm)
+                activeCallback?.onRmsLevel(norm)
+            }
+
+            override fun onBufferReceived(buffer: ByteArray?) = Unit
+            override fun onEndOfSpeech() = Unit
+
+            override fun onError(error: Int) {
+                if (token != sessionToken || !listening) return
+                val cb = activeCallback
+                VoiceStateMachine.setRmsLevel(0f)
+                destroyRecognizerInternal()
+
+                Log.i(AgentConstants.LOG_TAG, "sr_error code=$error offline=$preferOffline")
+
+                // Automatic fallback: if selected language isn't available offline, switch to online recognition.
+                if ((error == SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED ||
+                        error == SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE) &&
+                    preferOffline && !triedOnlineFallback
+                ) {
+                    cb?.onStatusNotice("Offline speech unavailable for $languageTag — using online recognition.")
+                    scheduleRetry(
+                        delayMs = ONLINE_FALLBACK_DELAY_MS,
+                        token = token,
+                        languageTag = languageTag,
+                        preferOffline = false,
+                        triedOnlineFallback = true,
+                        retriedBusyOrTimeout = retriedBusyOrTimeout
+                    )
+                    return
+                }
+
+                // Single automatic retry for busy recognizer.
+                if (error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY && !retriedBusyOrTimeout) {
+                    retryBackoffMs = (retryBackoffMs * 2).coerceAtMost(AgentConstants.SPEECH_RETRY_BACKOFF_MAX_MS)
+                    scheduleRetry(
+                        delayMs = BUSY_RETRY_DELAY_MS,
+                        token = token,
+                        languageTag = languageTag,
+                        preferOffline = preferOffline,
+                        triedOnlineFallback = triedOnlineFallback,
+                        retriedBusyOrTimeout = true
+                    )
+                    return
+                }
+
+                // Single automatic retry for speech timeout (unless we already captured partial speech).
+                if (error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT &&
+                    lastPartialText.trim().isEmpty() && !retriedBusyOrTimeout
+                ) {
+                    scheduleRetry(
+                        delayMs = TIMEOUT_RETRY_DELAY_MS,
+                        token = token,
+                        languageTag = languageTag,
+                        preferOffline = preferOffline,
+                        triedOnlineFallback = triedOnlineFallback,
+                        retriedBusyOrTimeout = true
+                    )
+                    return
+                }
+
+                listening = false
+                activeCallback = null
+                VoiceStateMachine.releaseMic(VoiceStateMachine.MicOwner.COMMAND_RECOGNIZER)
+
+                when (error) {
+                    SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS ->
+                        cb?.onFatalError("Microphone permission denied.")
+                    SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED,
+                    SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE ->
+                        cb?.onFatalError("Selected speech language is not available offline or online.")
+                    SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> {
+                        retryBackoffMs = (retryBackoffMs * 2).coerceAtMost(AgentConstants.SPEECH_RETRY_BACKOFF_MAX_MS)
+                        cb?.onUnclearSpeech("Speech recognizer busy")
+                    }
+                    SpeechRecognizer.ERROR_NO_MATCH,
+                    SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> {
+                        val partial = lastPartialText.trim()
+                        lastPartialText = ""
+                        if (partial.isNotEmpty()) {
+                            cb?.onFinalTranscript(partial, -1f)
+                        } else {
+                            cb?.onUnclearSpeech("No speech matched")
+                        }
+                    }
+                    SpeechRecognizer.ERROR_NETWORK,
+                    SpeechRecognizer.ERROR_NETWORK_TIMEOUT ->
+                        cb?.onUnclearSpeech("Network error during speech recognition")
+                    else ->
+                        cb?.onUnclearSpeech("Speech error ($error)")
+                }
+            }
+
+            override fun onResults(results: Bundle?) {
+                if (token != sessionToken || !listening) return
+                val cb = activeCallback
+                listening = false
+                activeCallback = null
+                VoiceStateMachine.setRmsLevel(0f)
+                destroyRecognizerInternal()
+                VoiceStateMachine.releaseMic(VoiceStateMachine.MicOwner.COMMAND_RECOGNIZER)
+
+                val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION).orEmpty()
+                val scores = results?.getFloatArray(SpeechRecognizer.CONFIDENCE_SCORES)
+                val (topText, topConfidence) = pickBestTranscript(matches, scores, lastPartialText)
+                lastPartialText = ""
+
+                if (topText.isEmpty()) {
+                    cb?.onUnclearSpeech("Empty transcript")
+                } else {
+                    cb?.onFinalTranscript(topText, topConfidence)
+                }
+            }
+
+            override fun onPartialResults(partialResults: Bundle?) {
+                if (token != sessionToken || !listening) return
+                val partial = partialResults
+                    ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                    ?.firstOrNull()
+                    ?.trim()
+                    .orEmpty()
+                if (partial.isNotEmpty()) {
+                    lastPartialText = partial
+                    activeCallback?.onPartialTranscript(partial)
+                }
+            }
+
+            override fun onEvent(eventType: Int, params: Bundle?) = Unit
+        })
+
+        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE, languageTag)
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, languageTag)
+            putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+            putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, preferOffline)
+            putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
+            putExtra(
+                RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS,
+                AgentConstants.SPEECH_SILENCE_HINT_MS
+            )
+            putExtra(
+                RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS,
+                AgentConstants.SPEECH_SILENCE_HINT_MS
+            )
+        }
+        try {
+            rec.startListening(intent)
+        } catch (_: RuntimeException) {
+            if (token != sessionToken) return
+            destroyRecognizerInternal()
+            if (!retriedBusyOrTimeout) {
+                scheduleRetry(
+                    delayMs = BUSY_RETRY_DELAY_MS,
+                    token = token,
+                    languageTag = languageTag,
+                    preferOffline = preferOffline,
+                    triedOnlineFallback = triedOnlineFallback,
+                    retriedBusyOrTimeout = true
+                )
+            } else {
+                val cb = activeCallback
+                listening = false
+                activeCallback = null
+                VoiceStateMachine.setRmsLevel(0f)
+                VoiceStateMachine.releaseMic(VoiceStateMachine.MicOwner.COMMAND_RECOGNIZER)
+                cb?.onUnclearSpeech("Could not start listening")
+            }
+        }
+    }
+
+    private fun scheduleRetry(
+        delayMs: Long,
+        token: Int,
+        languageTag: String,
+        preferOffline: Boolean,
+        triedOnlineFallback: Boolean,
+        retriedBusyOrTimeout: Boolean
+    ) {
+        cancelPendingStart()
+        val retry = Runnable {
+            beginAttempt(
+                token = token,
+                languageTag = languageTag,
+                preferOffline = preferOffline,
+                triedOnlineFallback = triedOnlineFallback,
+                retriedBusyOrTimeout = retriedBusyOrTimeout
+            )
+        }
+        pendingStartRunnable = retry
+        main.postDelayed(retry, delayMs)
+    }
+
+    private fun cancelPendingStart() {
+        pendingStartRunnable?.let { main.removeCallbacks(it) }
+        pendingStartRunnable = null
     }
 
     fun currentBackoffMs(): Long = retryBackoffMs
 
     fun stopListening() {
+        val token = ++sessionToken
         main.post {
+            if (token != sessionToken) return@post
+            cancelPendingStart()
             listening = false
             activeCallback = null
             lastPartialText = ""
@@ -204,6 +352,11 @@ internal class VoiceController(private val context: Context) {
     }
 
     companion object {
+        private const val RECREATE_DELAY_MS = 120L
+        private const val ONLINE_FALLBACK_DELAY_MS = 180L
+        private const val BUSY_RETRY_DELAY_MS = 350L
+        private const val TIMEOUT_RETRY_DELAY_MS = 250L
+
         private val fillers = setOf("anisha", "please", "karo", "kar", "now", "hey", "ok", "okay")
         private val stopTokens = setOf("stop", "ruk", "ruko", "bas")
         private val sleepTokens = setOf("sleep")

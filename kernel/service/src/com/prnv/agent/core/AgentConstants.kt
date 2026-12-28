@@ -5,6 +5,10 @@ internal object AgentConstants {
     const val OWN_PACKAGE = "com.prnv.agent"
     const val DEFAULT_MODEL = "gemini-3.5-flash-lite"
     const val GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/models"
+    const val GROQ_CHAT_URL = "https://api.groq.com/openai/v1/chat/completions"
+    const val DEFAULT_GROQ_MODEL = "qwen/qwen3.8-27b"
+    const val OPENROUTER_CHAT_URL = "https://openrouter.ai/api/v1/chat/completions"
+    const val DEFAULT_OPENROUTER_MODEL = "nvidia/nemotron-3.5-super-vl:free"
 
     // API gate & retry policy (free tier: 15 RPM -> enforce 14/60s + 4.5s gap).
     const val MIN_CALL_GAP_MS = 4_500L
@@ -32,6 +36,11 @@ internal object AgentConstants {
     const val WAIT_MIN_SECONDS = 1
     const val WAIT_MAX_SECONDS = 60
     const val CONFIRM_TIMEOUT_MS = 60_000L
+    const val CHROME_PACKAGE = "com.android.chrome"
+    const val LOOP_MAX_SAME_ACTION = 2
+    const val LOOP_MAX_BLOCKED_ATTEMPTS = 3
+    const val LOOP_TAP_PROXIMITY_PX = 24
+    const val LOOP_SWIPE_BUCKET = 40
 
     // Swipe safe area (0-1000 relative coordinates) to avoid Android system gesture bars.
     const val SWIPE_SAFE_MIN_X = 100
