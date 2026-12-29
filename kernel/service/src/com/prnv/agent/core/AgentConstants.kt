@@ -118,6 +118,10 @@ internal object AgentConstants {
     const val CHECKLIST_MAX_REJECTED_ACTIONS = 3
     const val SESSION_SCREEN_SUMMARY_MAX_CHARS = 180
 
+    // Update 4.1 safety & splash limits.
+    const val PAYMENT_PAGE_MIN_WEAK_SIGNALS = 2
+    const val SPLASH_TOTAL_MS = 1_320L
+
     // Edge bubble & overlay dimensions.
     const val EDGE_BUBBLE_DP = 38
     const val ANNOUNCEMENT_MS = 2_400L

@@ -3,7 +3,7 @@ package com.prnv.agent.core
 import android.view.accessibility.AccessibilityNodeInfo
 
 /**
- * Safety classifier for personal PRNV Agent use:
+ * Safety classifier for personal OLENTU use:
  * Allows explicit user-requested send/call/open/search/reply without confirmation.
  * Requires Yes/No confirmation ONLY for delete, pay, and install.
  */
@@ -108,6 +108,118 @@ internal object AgentSafety {
         return if (cmdMatchesPay || cmdMatchesRemove) CommandTapPolicy.REQUIRE_APPROVAL else CommandTapPolicy.HARD_BLOCK
     }
 
+    enum class PaymentPageAction { ALLOW, STOP_AND_BACK, STOP_ONLY }
+
+    data class PaymentPageDecision(
+        val action: PaymentPageAction,
+        val isPaymentPage: Boolean,
+        val userExplicitlyRequested: Boolean,
+        val reason: String,
+        val matchedSignals: List<String> = emptyList()
+    )
+
+    private val strongPaymentPageSignals = listOf(
+        "start free trial" to Regex("""\bstart\s+(?:your\s+)?free\s+trial\b""", RegexOption.IGNORE_CASE),
+        "proceed to checkout" to Regex("""\bproceed\s+to\s+checkout\b""", RegexOption.IGNORE_CASE),
+        "proceed to pay" to Regex("""\bproceed\s+to\s+pay\b""", RegexOption.IGNORE_CASE),
+        "payment method" to Regex("""\bpayment\s+method\b""", RegexOption.IGNORE_CASE),
+        "card number" to Regex("""\bcard\s+number\b""", RegexOption.IGNORE_CASE),
+        "order summary" to Regex("""\border\s+summary\b""", RegexOption.IGNORE_CASE),
+        "auto-renew" to Regex("""\bauto[\s-]?renew(?:s|al|ing)?\b""", RegexOption.IGNORE_CASE),
+        "in-app purchase" to Regex("""\bin[\s-]?app\s+purchase\b""", RegexOption.IGNORE_CASE),
+        "google play billing" to Regex("""\bgoogle\s+play\s+(?:billing|store\s+subscription)\b""", RegexOption.IGNORE_CASE),
+        "enter upi pin" to Regex("""\benter\s+upi\s+pin\b""", RegexOption.IGNORE_CASE),
+        "complete payment" to Regex("""\bcomplete\s+payment\b""", RegexOption.IGNORE_CASE),
+        "confirm subscription" to Regex("""\bconfirm\s+subscription\b""", RegexOption.IGNORE_CASE)
+    )
+
+    private val weakPaymentPageSignals = listOf(
+        "free trial" to Regex("""\bfree\s+trial\b""", RegexOption.IGNORE_CASE),
+        "subscribe" to Regex("""\bsubscribe(?:\s+now)?\b""", RegexOption.IGNORE_CASE),
+        "subscription" to Regex("""\bsubscription\b""", RegexOption.IGNORE_CASE),
+        "checkout" to Regex("""\bcheckout\b""", RegexOption.IGNORE_CASE),
+        "billing" to Regex("""\bbilling\b""", RegexOption.IGNORE_CASE),
+        "pay now" to Regex("""\bpay\s+now\b""", RegexOption.IGNORE_CASE),
+        "buy now" to Regex("""\bbuy\s+now\b""", RegexOption.IGNORE_CASE),
+        "total due" to Regex("""\btotal\s+due\b""", RegexOption.IGNORE_CASE),
+        "renews at" to Regex("""\brenews?\s+(?:at|for|on)\b""", RegexOption.IGNORE_CASE),
+        "per month" to Regex("""\b(?:per\s+month|/month|/mo)\b""", RegexOption.IGNORE_CASE),
+        "per year" to Regex("""\b(?:per\s+year|/year|/yr)\b""", RegexOption.IGNORE_CASE),
+        "monthly plan" to Regex("""\b(?:monthly|annual|yearly)\s+plan\b""", RegexOption.IGNORE_CASE),
+        "credit/debit card" to Regex("""\b(?:credit|debit)\s+card\b""", RegexOption.IGNORE_CASE),
+        "upi" to Regex("""\bupi\b""", RegexOption.IGNORE_CASE)
+    )
+
+    private val paymentProcessingRegex = Regex(
+        """\b(processing\s+payment|payment\s+successful|payment\s+complete|transaction\s+in\s+progress|do\s+not\s+press\s+back)\b""",
+        RegexOption.IGNORE_CASE
+    )
+
+    /**
+     * Pure policy helper for unexpected payment, free trial, subscription, or checkout pages.
+     * Existing classifyAction hard-block rules always stay active — stricter rule wins.
+     */
+    fun evaluatePaymentPage(
+        screenPackage: String,
+        screenTexts: List<String>,
+        userCommand: String,
+        canGoBackSafely: Boolean = true
+    ): PaymentPageDecision {
+        val pkgLower = screenPackage.lowercase().trim()
+        val combinedScreen = screenTexts.joinToString(" ")
+        val matched = mutableListOf<String>()
+        var strongHit = false
+
+        if (pkgLower in knownPaymentPackages) {
+            matched.add("pkg:$pkgLower")
+            strongHit = true
+        }
+        for ((name, regex) in strongPaymentPageSignals) {
+            if (regex.containsMatchIn(combinedScreen)) {
+                matched.add(name)
+                strongHit = true
+            }
+        }
+        var weakHits = 0
+        for ((name, regex) in weakPaymentPageSignals) {
+            if (regex.containsMatchIn(combinedScreen)) {
+                matched.add(name)
+                weakHits++
+            }
+        }
+
+        val isPaymentPage = strongHit || weakHits >= AgentConstants.PAYMENT_PAGE_MIN_WEAK_SIGNALS
+        if (!isPaymentPage) {
+            return PaymentPageDecision(
+                action = PaymentPageAction.ALLOW,
+                isPaymentPage = false,
+                userExplicitlyRequested = false,
+                reason = ""
+            )
+        }
+
+        val explicitUserRequest = userCommand.isNotBlank() && payTerms.containsMatchIn(userCommand)
+        if (explicitUserRequest) {
+            return PaymentPageDecision(
+                action = PaymentPageAction.ALLOW,
+                isPaymentPage = true,
+                userExplicitlyRequested = true,
+                reason = "Payment page matches user command; existing hard-block tap rules still apply.",
+                matchedSignals = matched.distinct().take(6)
+            )
+        }
+
+        val unsafeToBack = !canGoBackSafely || paymentProcessingRegex.containsMatchIn(combinedScreen)
+        val decisionAction = if (unsafeToBack) PaymentPageAction.STOP_ONLY else PaymentPageAction.STOP_AND_BACK
+        return PaymentPageDecision(
+            action = decisionAction,
+            isPaymentPage = true,
+            userExplicitlyRequested = false,
+            reason = "Unexpected payment, free trial, subscription, or checkout page appeared (${matched.distinct().take(3).joinToString(", ")}).",
+            matchedSignals = matched.distinct().take(6)
+        )
+    }
+
     fun classifyAction(
         action: GeminiClient.Action,
         currentPackage: String,
@@ -172,7 +284,7 @@ internal object AgentSafety {
                 return ConfirmationRequest(
                     risk = Risk.NONE,
                     title = "Confirm action?",
-                    body = action.reason.ifBlank { "Anisha paused for your confirmation." }
+                    body = action.reason.ifBlank { "OLENTU paused for your confirmation." }
                 )
             }
             return buildRequest(inferred, action, targetNodeText, targetNodeDesc, currentPackage)

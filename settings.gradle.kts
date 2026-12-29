@@ -3,5 +3,5 @@ dependencyResolutionManagement {
     repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
     repositories { mavenCentral(); google() }
 }
-rootProject.name = "PRNV Agent"
+rootProject.name = "OLENTU"
 include(":app")

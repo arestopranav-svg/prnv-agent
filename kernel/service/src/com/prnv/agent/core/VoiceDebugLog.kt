@@ -204,7 +204,7 @@ internal object VoiceDebugLog {
     fun buildCopyableLog(appPackage: String): String = synchronized(lock) {
         buildString {
             appendLine(
-                "PRNV Agent Phase A Log | sdk=${Build.VERSION.SDK_INT} | device=${Build.MANUFACTURER} ${Build.MODEL} | pkg=$appPackage | entries=${lines.size}"
+                "OLENTU Phase A Log | sdk=${Build.VERSION.SDK_INT} | device=${Build.MANUFACTURER} ${Build.MODEL} | pkg=$appPackage | entries=${lines.size}"
             )
             appendLine("format: time | session | state | event | detail")
             appendLine("---")

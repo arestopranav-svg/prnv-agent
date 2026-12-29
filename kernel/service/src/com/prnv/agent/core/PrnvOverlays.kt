@@ -129,7 +129,7 @@ internal class PrnvOverlays(private val ax: PrnvWindows, announcementMs: Long) :
             layout(WRAP_CONTENT, WRAP_CONTENT, FLAG_NOT_TOUCHABLE).apply {
                 gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
                 y = topInset + dp(6)
-                title = "PRNV Agent session end"
+                title = "OLENTU session end"
             }
         )
         ax.keepEndPill(notice, 4_000L)

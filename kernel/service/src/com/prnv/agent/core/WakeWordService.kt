@@ -234,7 +234,7 @@ class WakeWordService : Service() {
                 startForegroundService(launchIntent)
             } catch (e: RuntimeException) {
                 Log.w(AgentConstants.LOG_TAG, "wake_launch_agent_failed: ${e.javaClass.simpleName}")
-                notifyError("Could not start Anisha from wake word. Open PRNV Agent.")
+                notifyError("Could not start OLENTU from wake word. Open OLENTU.")
                 resumeListeningIfEnabled()
             }
         }

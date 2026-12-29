@@ -195,7 +195,7 @@ internal class OpenAiCompatClient(
                 setRequestProperty("Content-Type", "application/json; charset=utf-8")
                 setRequestProperty("Authorization", "Bearer $cleanKey")
                 if (sendTitleHeader) {
-                    setRequestProperty("X-Title", "PRNV Agent")
+                    setRequestProperty("X-Title", "OLENTU")
                 }
             }
         } catch (e: IOException) {

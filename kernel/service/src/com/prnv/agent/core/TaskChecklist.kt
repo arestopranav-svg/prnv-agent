@@ -172,6 +172,200 @@ internal object ChecklistEngine {
         RegexOption.IGNORE_CASE
     )
     private val safeStepIdRegex = Regex("""^step_\d{1,3}$""")
+    private val nonWordRegex = Regex("""[^a-z0-9\s]""")
+    private val spacesRegex = Regex("""\s+""")
+
+    private val intentFillerWords = setOf(
+        "the", "a", "an", "on", "in", "at", "to", "of", "for", "into", "from", "with", "by",
+        "and", "then", "my", "your", "that", "this", "its", "homepage", "home", "page",
+        "screen", "app", "application", "button", "btn", "icon", "field", "box", "bar",
+        "tab", "option", "link", "item", "element", "target", "menu", "row", "card",
+        "please", "karo", "kar", "now", "next", "first", "again", "step", "just", "view"
+    )
+
+    private val verbSynonyms = mapOf(
+        "tap" to "tap", "click" to "tap", "press" to "tap", "hit" to "tap", "select" to "tap",
+        "choose" to "tap", "pick" to "tap", "touch" to "tap",
+        "search" to "search", "find" to "search", "lookup" to "search", "query" to "search",
+        "type" to "type", "enter" to "type", "write" to "type", "input" to "type", "fill" to "type",
+        "swipe" to "swipe", "scroll" to "swipe", "drag" to "swipe",
+        "check" to "check", "verify" to "check", "confirm" to "check", "read" to "check",
+        "see" to "check", "inspect" to "check", "look" to "check", "observe" to "check",
+        "send" to "send", "reply" to "send", "submit" to "send", "post" to "send",
+        "open" to "open", "launch" to "open", "visit" to "open", "navigate" to "open", "go" to "open"
+    )
+
+    data class NormalizedIntent(
+        val verb: String,
+        val tokens: Set<String>,
+        val rawNormalized: String
+    )
+
+    data class FinishReconciliation(
+        val steps: List<ChecklistStep>,
+        val allSatisfied: Boolean,
+        val markedDoneIds: List<String>,
+        val trulyRemaining: List<ChecklistStep>
+    )
+
+    private val genericTapVerbs = setOf("tap", "click", "press", "hit", "touch")
+
+    fun normalizeIntent(title: String): NormalizedIntent {
+        val cleaned = SessionRedactor.redactText(title, AgentConstants.CHECKLIST_MAX_TITLE_CHARS)
+            .lowercase()
+            .replace(nonWordRegex, " ")
+            .replace(spacesRegex, " ")
+            .trim()
+        if (cleaned.isEmpty()) return NormalizedIntent("", emptySet(), "")
+        val rawWords = cleaned.split(" ").filter { it.isNotBlank() }
+        val firstVerb = verbSynonyms[rawWords.firstOrNull().orEmpty()].orEmpty()
+        val contentTokens = rawWords.mapIndexedNotNull { idx, w ->
+            if (w in intentFillerWords) return@mapIndexedNotNull null
+            val mapped = verbSynonyms[w] ?: w
+            if (idx == 0 && mapped == firstVerb) return@mapIndexedNotNull null
+            if (w in genericTapVerbs) return@mapIndexedNotNull null
+            if (w.length < 2) null else mapped
+        }.toSet()
+        return NormalizedIntent(
+            verb = firstVerb,
+            tokens = contentTokens,
+            rawNormalized = cleaned
+        )
+    }
+
+    /**
+     * Checks whether two step titles express the same intent so repeated proposals
+     * like "Tap search icon", "Tap search button on homepage", and "Search icon tap"
+     * merge instead of duplicating.
+     */
+    fun isSameIntent(a: String, b: String): Boolean {
+        val ia = normalizeIntent(a)
+        val ib = normalizeIntent(b)
+        if (ia.rawNormalized.isEmpty() || ib.rawNormalized.isEmpty()) return false
+        if (ia.rawNormalized == ib.rawNormalized) return true
+
+        val verbsCompatible = ia.verb == ib.verb ||
+            ia.verb.isEmpty() || ib.verb.isEmpty() ||
+            (ia.verb in setOf("tap", "open") && ib.verb in setOf("tap", "open")) ||
+            (ia.verb in setOf("tap", "search") && ib.verb in setOf("tap", "search") &&
+                ("search" in ia.tokens || "search" in ib.tokens || ia.verb == "search" || ib.verb == "search"))
+
+        if (!verbsCompatible) return false
+
+        val ta = if (ia.verb == "search" && ia.tokens.isEmpty()) setOf("search") else ia.tokens
+        val tb = if (ib.verb == "search" && ib.tokens.isEmpty()) setOf("search") else ib.tokens
+        if (ta.isEmpty() && tb.isEmpty()) return ia.verb.isNotEmpty() && ia.verb == ib.verb
+        if (ta.isEmpty() || tb.isEmpty()) return false
+
+        val overlap = ta.intersect(tb)
+        if (overlap.isEmpty()) return false
+        if (ta == tb) return true
+        // Subset match handles "Tap search" vs "Tap search button on homepage".
+        if (overlap.size == minOf(ta.size, tb.size) && overlap.isNotEmpty()) return true
+        val jaccard = overlap.size.toDouble() / (ta.union(tb).size.toDouble())
+        return jaccard >= 0.5
+    }
+
+    private fun extractEvidenceTokens(
+        screenTexts: List<String>,
+        findings: List<String>,
+        currentPackage: String,
+        reportText: String
+    ): Set<String> {
+        val combined = buildString {
+            screenTexts.forEach { append(' ').append(it) }
+            findings.forEach { append(' ').append(it) }
+            if (currentPackage.isNotBlank()) append(' ').append(currentPackage.replace('.', ' '))
+            if (reportText.isNotBlank()) append(' ').append(reportText)
+        }.lowercase().replace(nonWordRegex, " ").replace(spacesRegex, " ").trim()
+        if (combined.isEmpty()) return emptySet()
+        return combined.split(" ")
+            .filter { it.length >= 3 && it !in intentFillerWords && it !in verbSynonyms.keys }
+            .toSet()
+    }
+
+    /**
+     * Checks if visible screen text / findings already satisfy the goal so the agent finishes
+     * immediately without unnecessary confirmation taps.
+     */
+    fun isGoalAlreadyVisibleOnScreen(
+        goal: String,
+        screenTexts: List<String>,
+        findings: List<String>,
+        currentPackage: String = ""
+    ): Boolean {
+        val goalIntent = normalizeIntent(goal)
+        val required = goalIntent.tokens.filter { it.length >= 3 && it !in verbSynonyms.keys }.toSet()
+        if (required.isEmpty()) return false
+        val evidence = extractEvidenceTokens(screenTexts, findings, currentPackage, "")
+        if (evidence.isEmpty()) return false
+        val matched = required.intersect(evidence).size
+        return matched.toDouble() / required.size.toDouble() >= 0.75
+    }
+
+    /**
+     * Before reporting incomplete when the model calls "done", checks locally whether remaining
+     * non-BLOCKED steps are duplicates of DONE steps or already satisfied by screen evidence.
+     */
+    fun reconcileRemainingStepsForFinish(
+        steps: List<ChecklistStep>,
+        screenTexts: List<String>,
+        findings: List<String>,
+        goalText: String = "",
+        currentPackage: String = "",
+        reportText: String = ""
+    ): FinishReconciliation {
+        if (steps.isEmpty()) return FinishReconciliation(steps, true, emptyList(), emptyList())
+        val evidenceTokens = extractEvidenceTokens(screenTexts, findings, currentPackage, reportText)
+        val goalVisible = goalText.isNotBlank() && isGoalAlreadyVisibleOnScreen(goalText, screenTexts, findings, currentPackage)
+        val doneTitles = steps.filter { it.status == StepStatus.DONE }.map { it.title }.toMutableList()
+        val markedDoneIds = mutableListOf<String>()
+
+        val updated = steps.map { step ->
+            if (step.status == StepStatus.DONE) return@map step
+            // Never silently auto-complete hard-blocked or unverified side-effect steps.
+            if (step.status == StepStatus.BLOCKED || step.unverified) return@map step
+
+            val dupOfDone = doneTitles.any { isSameIntent(it, step.title) }
+            if (dupOfDone) {
+                markedDoneIds.add(step.id)
+                return@map step.copy(status = StepStatus.DONE, note = "Matched completed step", unverified = false)
+            }
+
+            val stepIntent = normalizeIntent(step.title)
+            val contentTokens = stepIntent.tokens.filter { it.length >= 3 && it !in verbSynonyms.keys }.toSet()
+            val evidenceHitRatio = if (contentTokens.isNotEmpty() && evidenceTokens.isNotEmpty()) {
+                contentTokens.intersect(evidenceTokens).size.toDouble() / contentTokens.size.toDouble()
+            } else 0.0
+
+            val isReadOrCheckStep = stepIntent.verb == "check" || stepIntent.verb == "search"
+            val isSatisfiedByScreen = when {
+                // Non-side-effect check/verify step whose target tokens are visible on screen or in findings.
+                !step.isSideEffect && isReadOrCheckStep && contentTokens.isNotEmpty() && evidenceHitRatio >= 0.6 -> true
+                // Original goal step or non-side-effect navigation/open step already clearly seen on screen.
+                !step.isSideEffect && contentTokens.isNotEmpty() && evidenceHitRatio >= 0.8 -> true
+                // Goal itself is visibly satisfied on screen and this non-side-effect step is the remaining goal wrapper.
+                !step.isSideEffect && step.isOriginalGoal && goalVisible -> true
+                else -> false
+            }
+
+            if (isSatisfiedByScreen) {
+                markedDoneIds.add(step.id)
+                doneTitles.add(step.title)
+                step.copy(status = StepStatus.DONE, note = "Seen on screen", unverified = false)
+            } else {
+                step
+            }
+        }
+
+        val trulyRemaining = updated.filter { it.status != StepStatus.DONE }
+        return FinishReconciliation(
+            steps = updated,
+            allSatisfied = trulyRemaining.isEmpty(),
+            markedDoneIds = markedDoneIds,
+            trulyRemaining = trulyRemaining
+        )
+    }
 
     fun createInitialChecklist(rawCommand: String): List<ChecklistStep> {
         val redacted = SessionRedactor.redactGoal(rawCommand, maxChars = 400).text
@@ -248,28 +442,56 @@ internal object ChecklistEngine {
             ?: steps.firstOrNull { it.status == StepStatus.PENDING }
 
     /**
-     * Adds model-proposed sub-steps without EVER deleting or rewriting original goal steps
-     * or completed/blocked/failed steps. Bounded to [maxSteps].
+     * Adds model-proposed sub-steps without EVER deleting or rewriting original goal steps,
+     * duplicating normalized intents, re-adding DONE intents, or exceeding [maxSteps].
      */
     fun applyModelSubSteps(
         steps: List<ChecklistStep>,
         proposedTitles: List<String>,
         maxSteps: Int = AgentConstants.CHECKLIST_MAX_STEPS
     ): List<ChecklistStep> {
-        if (proposedTitles.isEmpty() || steps.size >= maxSteps) return enforceSingleInProgress(steps)
+        if (proposedTitles.isEmpty()) return enforceSingleInProgress(steps)
         val result = steps.toMutableList()
-        val existingNormalized = result.map { it.title.lowercase().trim() }.toMutableSet()
         var nextNum = result.maxOfOrNull {
             it.id.removePrefix("step_").toIntOrNull() ?: 0
         } ?: 0
 
         for (raw in proposedTitles) {
-            if (result.size >= maxSteps) break
             val clean = SessionRedactor.redactText(raw, AgentConstants.CHECKLIST_MAX_TITLE_CHARS)
             if (clean.length < 3) continue
-            val norm = clean.lowercase().trim()
-            if (norm in existingNormalized) continue
-            existingNormalized.add(norm)
+
+            // Never re-add any intent that matches a DONE step in this same task.
+            val matchesDone = result.any { it.status == StepStatus.DONE && isSameIntent(it.title, clean) }
+            if (matchesDone) continue
+
+            // Merge/reuse if an existing non-DONE step already expresses the same intent.
+            val existingIdx = result.indexOfFirst { it.status != StepStatus.DONE && isSameIntent(it.title, clean) }
+            if (existingIdx >= 0) {
+                val existing = result[existingIdx]
+                if (!existing.isOriginalGoal && existing.note.isBlank() &&
+                    clean.lowercase().trim() != existing.title.lowercase().trim()
+                ) {
+                    result[existingIdx] = existing.copy(
+                        note = SessionRedactor.redactText("Merged: $clean", AgentConstants.CHECKLIST_MAX_NOTE_CHARS)
+                    )
+                }
+                continue
+            }
+
+            // Cap reached: reuse/merge into active non-DONE step instead of growing forever.
+            if (result.size >= maxSteps) {
+                val reuseIdx = result.indexOfFirst { it.status == StepStatus.IN_PROGRESS || it.status == StepStatus.PENDING }
+                if (reuseIdx >= 0 && !result[reuseIdx].isOriginalGoal) {
+                    val existing = result[reuseIdx]
+                    if (existing.note.isBlank()) {
+                        result[reuseIdx] = existing.copy(
+                            note = SessionRedactor.redactText("Includes: $clean", AgentConstants.CHECKLIST_MAX_NOTE_CHARS)
+                        )
+                    }
+                }
+                continue
+            }
+
             nextNum++
             result.add(
                 ChecklistStep(

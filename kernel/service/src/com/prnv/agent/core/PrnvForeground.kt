@@ -735,6 +735,7 @@ class PrnvForeground : Service() {
         val loopGuard = AgentLoopGuard()
         var pendingLoopDirective = ""
         var skipGoHome = continueFromCurrent
+        var backedOutOfPaymentPage = false
 
         val isResumed = resumeSession != null
         var activeSession: SavedSession = if (resumeSession != null) {
@@ -965,6 +966,40 @@ class PrnvForeground : Service() {
 
                 val tree = ax.dumpTreeSummary()
                 lastTree = tree
+                val screenTexts = tree.nodes.mapNotNull { it.label().takeIf { l -> l.isNotBlank() } }
+                val payPageDecision = AgentSafety.evaluatePaymentPage(
+                    screenPackage = tree.currentPackage,
+                    screenTexts = screenTexts,
+                    userCommand = currentCommand,
+                    canGoBackSafely = !backedOutOfPaymentPage
+                )
+                if (payPageDecision.action != AgentSafety.PaymentPageAction.ALLOW) {
+                    val didGoBack = if (payPageDecision.action == AgentSafety.PaymentPageAction.STOP_AND_BACK) {
+                        backedOutOfPaymentPage = true
+                        val okBack = ax.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK)
+                        if (okBack) waitForTreeChange(tree.treeHash)
+                        okBack
+                    } else false
+                    val activeId = ChecklistEngine.currentActiveStep(activeSession.checklist)?.id
+                    if (activeId != null) {
+                        activeSession = activeSession.copy(
+                            checklist = ChecklistEngine.markStepBlocked(activeSession.checklist, activeId, "Payment/trial page blocked")
+                        )
+                    }
+                    val backSuffix = if (didGoBack) " Went back once." else ""
+                    val msg = "${payPageDecision.reason} Stopped tapping for your safety.$backSuffix"
+                    Log.w(AgentConstants.LOG_TAG, "payment_page_blocked back=$didGoBack")
+                    addProblem(problems, msg)
+                    speakIfAllowed("Stopped because an unexpected payment or subscription page appeared.")
+                    completeTaskWithSession(
+                        currentCommand,
+                        buildLocalReport(msg, findings, plainSteps, problems),
+                        "Stopped (payment page)",
+                        activeSession,
+                        ::persistSession
+                    )
+                    return
+                }
                 val inTerminal = tree.currentPackage in AgentConstants.TERMINAL_PACKAGES
                 val treeUnchanged = lastTreeHash != null && tree.treeHash == lastTreeHash
                 if (!treeUnchanged) {
@@ -1089,9 +1124,18 @@ class PrnvForeground : Service() {
                     VoiceStateMachine.formatSessionContext(tree.currentPackage)
                 } else ""
                 val checklistContext = ContextSummaryBuilder.build(activeSession)
+                val goalLooksVisible = ChecklistEngine.isGoalAlreadyVisibleOnScreen(
+                    goal = currentCommand,
+                    screenTexts = screenTexts,
+                    findings = findings,
+                    currentPackage = tree.currentPackage
+                )
                 val sessionContext = buildString {
                     if (checklistContext.isNotBlank()) appendLine(checklistContext)
                     if (baseSessionContext.isNotBlank()) appendLine(baseSessionContext)
+                    if (goalLooksVisible) {
+                        appendLine("GOAL EVIDENCE VISIBLE: Screen evidence appears to match the user's goal. If the requested result is already visible, call done immediately and report it; do NOT tap again to confirm.")
+                    }
                     if (pendingLoopDirective.isNotBlank()) {
                         append(pendingLoopDirective)
                     } else if (noEffectNote.isNotBlank()) {
@@ -1284,11 +1328,26 @@ class PrnvForeground : Service() {
                     restoreOverlaysIfHidden(overlaysHidden)
                     overlaysHidden = false
                     val sessionNow = getSession()
-                    val allStepsDone = ChecklistEngine.allDone(sessionNow.checklist)
-                    if (!allStepsDone) {
-                        addProblem(problems, "Model stopped before every checklist step was verified. Remaining: ${ChecklistEngine.remainingSummary(sessionNow.checklist)}")
-                    }
                     val draft = topReport.ifBlank { action.reason }
+                    val doneScreenTexts = liveTree.nodes.mapNotNull { it.label().takeIf { l -> l.isNotBlank() } }
+                    val recon = ChecklistEngine.reconcileRemainingStepsForFinish(
+                        steps = sessionNow.checklist,
+                        screenTexts = doneScreenTexts,
+                        findings = findings,
+                        goalText = command,
+                        currentPackage = liveTree.currentPackage,
+                        reportText = draft
+                    )
+                    val reconciledSession = if (recon.markedDoneIds.isNotEmpty()) {
+                        Log.i(AgentConstants.LOG_TAG, "finish_reconciled doneIds=${recon.markedDoneIds.joinToString(",")}")
+                        sessionNow.copy(checklist = recon.steps)
+                    } else {
+                        sessionNow
+                    }
+                    val allStepsDone = recon.allSatisfied
+                    if (!allStepsDone) {
+                        addProblem(problems, "Model stopped before every checklist step was verified. Remaining: ${ChecklistEngine.remainingSummary(reconciledSession.checklist)}")
+                    }
                     val finalReport = maybeEnhanceReport(
                         providers = providers,
                         command = command,
@@ -1300,7 +1359,7 @@ class PrnvForeground : Service() {
                         lastScreenshotTreeHash = lastScreenshotTreeHash,
                         lastScreenshotBytes = lastScreenshotBytes
                     )
-                    updateSession(sessionNow, allStepsDone)
+                    updateSession(reconciledSession, allStepsDone)
                     completeTask(command, ReportSanitizer.sanitizeReport(finalReport), if (allStepsDone) "Task finished" else "Stopped (incomplete)")
                     return BatchOutcome(true)
                 }
@@ -1386,6 +1445,34 @@ class PrnvForeground : Service() {
                     )
                 } else {
                     targetNode?.text
+                }
+                if (action.type == "tap" || action.type == "send") {
+                    val liveTexts = liveTree.nodes.mapNotNull { it.label().takeIf { l -> l.isNotBlank() } }
+                    val payGuard = AgentSafety.evaluatePaymentPage(
+                        screenPackage = liveTree.currentPackage,
+                        screenTexts = liveTexts,
+                        userCommand = command,
+                        canGoBackSafely = idx == 0
+                    )
+                    if (payGuard.action != AgentSafety.PaymentPageAction.ALLOW) {
+                        restoreOverlaysIfHidden(overlaysHidden)
+                        overlaysHidden = false
+                        val wentBack = if (payGuard.action == AgentSafety.PaymentPageAction.STOP_AND_BACK) {
+                            val okBack = ax.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK)
+                            if (okBack) waitForTreeChange(liveTree.treeHash)
+                            okBack
+                        } else false
+                        val blocked = getSession().let { s ->
+                            s.copy(checklist = ChecklistEngine.markStepBlocked(s.checklist, validatedStepId, "Payment/trial page blocked"))
+                        }
+                        updateSession(blocked, false)
+                        val msg = "${payGuard.reason} Stopped tapping for your safety.${if (wentBack) " Went back once." else ""}"
+                        addProblem(problems, msg)
+                        speakIfAllowed("Stopped because an unexpected payment or subscription page appeared.")
+                        history.add("${action.summary()} -> payment_page_blocked")
+                        completeTask(command, buildLocalReport(msg, findings, plainSteps, problems), "Stopped (payment page)")
+                        return BatchOutcome(true)
+                    }
                 }
                 val confirm = AgentSafety.classifyAction(
                     action = action,

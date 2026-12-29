@@ -31,6 +31,7 @@ import android.window.OnBackInvokedCallback
 import android.window.OnBackInvokedDispatcher
 import androidx.activity.ComponentActivity
 import com.prnv.agent.art.HomeView
+import com.prnv.agent.art.OlentuSplashOverlay
 import com.prnv.agent.art.SetupView
 import com.prnv.agent.art.WelcomeView
 import com.prnv.agent.art.dp
@@ -87,6 +88,7 @@ class MainActivity : ComponentActivity() {
     private val uiScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var voiceUiJob: Job? = null
     private var checklistUiJob: Job? = null
+    private var splashOverlay: OlentuSplashOverlay? = null
     private val speaker by lazy { AgentSpeaker(this) }
 
     private enum class MicAction { START_VOICE_SESSION, ENABLE_WAKE_WORD }
@@ -144,6 +146,22 @@ class MainActivity : ComponentActivity() {
                 else -> Page.HOME
             }
         )
+
+        // Cold-start Netflix-style OLENTU splash (<1.4s, tap to skip, never runs on resume/rotation).
+        if (state == null && !hasPlayedColdSplash && !live && page == Page.HOME) {
+            hasPlayedColdSplash = true
+            val splash = OlentuSplashOverlay(
+                context = this,
+                wordmarkProvider = { (current as? HomeView)?.getWordmarkView() },
+                onFinished = {
+                    splashOverlay?.let { rootView.removeView(it) }
+                    splashOverlay = null
+                }
+            )
+            splashOverlay = splash
+            rootView.addView(splash, MATCH_PARENT, MATCH_PARENT)
+            rootView.post { splash.startIfNeeded() }
+        }
     }
 
     override fun onSaveInstanceState(out: Bundle) {
@@ -240,7 +258,7 @@ class MainActivity : ComponentActivity() {
         if (next == Page.HOME) {
             liquidBackground.setActive(false)
             liquidBackground.visibility = View.GONE
-            rootView.setBackgroundColor(0xFF0D0D0F.toInt())
+            rootView.setBackgroundColor(0xFF0A0A0D.toInt())
             container.visibility = View.GONE
             homeHost.visibility = View.VISIBLE
             homeHost.addView(screen, MATCH_PARENT, MATCH_PARENT)
@@ -515,7 +533,7 @@ class MainActivity : ComponentActivity() {
             if (grants.firstOrNull() != PackageManager.PERMISSION_GRANTED) {
                 Toast.makeText(
                     this,
-                    "Notification permission denied. Stop stays available inside PRNV Agent.",
+                    "Notification permission denied. Stop stays available inside OLENTU.",
                     Toast.LENGTH_LONG
                 ).show()
             }
@@ -797,6 +815,7 @@ class MainActivity : ComponentActivity() {
         super.onResume()
         visible.value = this
         if (!live) PrnvForeground.loadSavedSessionIntoUi(this)
+        (current as? HomeView)?.setAppForeground(true)
         refresh()
         voiceUiJob?.cancel()
         voiceUiJob = uiScope.launch {
@@ -836,6 +855,7 @@ class MainActivity : ComponentActivity() {
         voiceUiJob = null
         checklistUiJob?.cancel()
         checklistUiJob = null
+        (current as? HomeView)?.setAppForeground(false)
         main.removeCallbacks(reconnectTimeout)
         popup?.dismiss()
         offerWidget = false
@@ -844,6 +864,8 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
+        splashOverlay?.skip()
+        splashOverlay = null
         dialog?.dismiss()
         speaker.release()
         uiScope.cancel()
@@ -854,6 +876,7 @@ class MainActivity : ComponentActivity() {
         const val EXTRA_START_WAKE_PROMPT = "start_wake_prompt"
         private const val NOTIFICATIONS = 1
         private const val RECORD_AUDIO_REQ = 2
+        private var hasPlayedColdSplash = false
         private val visible = MutableStateFlow<MainActivity?>(null)
         private var message = ""
         private var finalReport = ""

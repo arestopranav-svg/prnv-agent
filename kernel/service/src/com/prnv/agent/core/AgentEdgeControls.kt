@@ -66,7 +66,7 @@ internal class AgentEdgeControls(
         gravity = Gravity.TOP or Gravity.START
         setFitInsetsTypes(0)
         layoutInDisplayCutoutMode = LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
-        title = "PRNV Agent controls"
+        title = "OLENTU controls"
     }
 
     private val root = FrameLayout(ax)

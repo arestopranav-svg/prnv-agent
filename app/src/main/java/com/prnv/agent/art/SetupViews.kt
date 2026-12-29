@@ -69,7 +69,7 @@ private fun Context.label(words: CharSequence, size: Int = 15, color: Int = mute
         includeFontPadding = false
         setTextColor(color)
         setLineSpacing(dp(2).toFloat(), 1f)
-        typeface = Typeface.create(Typeface.DEFAULT, weight, false)
+        typeface = Typeface.create(Typeface.SANS_SERIF, weight, false)
         breakStrategy = LineBreaker.BREAK_STRATEGY_BALANCED
     }
 
@@ -95,7 +95,7 @@ private fun Context.pill(words: String, primary: Boolean = true, bgColor: Int? =
         letterSpacing = 0f
         includeFontPadding = false
         gravity = Gravity.CENTER
-        typeface = Typeface.create(Typeface.DEFAULT, 600, false)
+        typeface = Typeface.create(Typeface.SANS_SERIF, 600, false)
         minimumHeight = dp(52)
         setPadding(dp(16), dp(12), dp(16), dp(12))
         filterTouchesWhenObscured = true
@@ -524,26 +524,106 @@ internal class HomeView(
     private val onDiscardSession: () -> Unit,
     private val onClearSession: () -> Unit,
     options: (View) -> Unit
-) : LinearLayout(context) {
-    private val bgColor = 0xFF0D0D0F.toInt()
-    private val surfaceColor = 0xFF17171A.toInt()
-    private val composerFill = 0xFF1B1B1F.toInt()
-    private val userBubbleColor = 0xFF232327.toInt()
-    private val borderColor = 0xFF2A2A2E.toInt()
-    private val subtleBorder = 0xFF323238.toInt()
+) : FrameLayout(context) {
+    private val bgColor = 0xFF0A0A0D.toInt()
+    private val surfaceColor = 0xCC17171C.toInt()
+    private val glassTopFill = 0xD1141418.toInt()
+    private val glassComposerFill = 0xDA16161B.toInt()
+    private val glassBorder = 0x26FFFFFF.toInt()
+    private val glassSoftBorder = 0x21FFFFFF.toInt()
+    private val userBubbleColor = 0xFF232328.toInt()
+    private val borderColor = 0xFF2A2A30.toInt()
+    private val subtleBorder = 0x2EFFFFFF.toInt()
+    private val timelineLineColor = 0x26FFFFFF.toInt()
     private val textPrimary = 0xFFF5F5F7.toInt()
-    private val textSecondary = 0xFF9A9AA2.toInt()
-    private val textMuted = 0xFF74747C.toInt()
-    private val accentProgress = 0xFF4DA3FF.toInt()
-    private val doneGreen = 0xFF34C759.toInt()
+    private val textSecondary = 0xFF9C9CA6.toInt()
+    private val textMuted = 0xFF767680.toInt()
+    private val accentProgress = 0xFF0A84FF.toInt()
+    private val doneGreen = 0xFF30D158.toInt()
     private val warnAmber = 0xFFFF9F0A.toInt()
-    private val errCoral = 0xFFFF6961.toInt()
+    private val errCoral = 0xFFFF453A.toInt()
 
     private var suppressWatchers = false
     private var suppressToggles = false
     private var settingsExpanded = false
     private var lastRenderedStepsSignature = ""
+    private val seenStepIds = mutableSetOf<String>()
     private var lastActiveGoal = ""
+    private var wasResumeVisible = false
+    private var appInForeground = true
+    private var lastBusyState = false
+    private var pulseAnimator: ValueAnimator? = null
+    private var activePulseDot: View? = null
+    private val wordmarkView = OlentuWordmarkView(context)
+    private lateinit var topBarFloat: LinearLayout
+    private lateinit var composerDockFloat: LinearLayout
+
+    private fun attachGentlePressScale(view: View) {
+        view.setOnTouchListener { v, event ->
+            when (event.actionMasked) {
+                android.view.MotionEvent.ACTION_DOWN -> {
+                    v.animate().scaleX(0.93f).scaleY(0.93f).setDuration(80L)
+                        .setInterpolator(android.view.animation.DecelerateInterpolator()).start()
+                }
+                android.view.MotionEvent.ACTION_UP, android.view.MotionEvent.ACTION_CANCEL -> {
+                    v.animate().scaleX(1f).scaleY(1f).setDuration(160L)
+                        .setInterpolator(android.view.animation.DecelerateInterpolator()).start()
+                }
+            }
+            false
+        }
+    }
+
+    private fun fadeSlideIn(view: View, distanceDp: Int = 8, durationMs: Long = 240L) {
+        if (!ValueAnimator.areAnimatorsEnabled()) return
+        view.alpha = 0f
+        view.translationY = context.dp(distanceDp).toFloat()
+        view.animate()
+            .alpha(1f)
+            .translationY(0f)
+            .setDuration(durationMs)
+            .setInterpolator(android.view.animation.DecelerateInterpolator(1.5f))
+            .start()
+    }
+
+    private fun stopPulseAnimator() {
+        pulseAnimator?.cancel()
+        pulseAnimator = null
+        activePulseDot?.alpha = 1f
+        activePulseDot = null
+    }
+
+    private fun startPulseOn(dot: View) {
+        stopPulseAnimator()
+        if (!ValueAnimator.areAnimatorsEnabled() || !appInForeground) return
+        activePulseDot = dot
+        pulseAnimator = ValueAnimator.ofFloat(0.45f, 1f).apply {
+            duration = 1_100L
+            repeatMode = ValueAnimator.REVERSE
+            repeatCount = ValueAnimator.INFINITE
+            addUpdateListener {
+                activePulseDot?.alpha = it.animatedValue as Float
+            }
+            start()
+        }
+    }
+
+    fun getWordmarkView(): OlentuWordmarkView = wordmarkView
+
+    fun setAppForeground(inForeground: Boolean) {
+        appInForeground = inForeground
+        wordmarkView.setLivingPaused(!inForeground || lastBusyState)
+        if (!inForeground) {
+            stopPulseAnimator()
+        } else if (lastBusyState) {
+            activePulseDot?.let { startPulseOn(it) }
+        }
+    }
+
+    override fun onDetachedFromWindow() {
+        stopPulseAnimator()
+        super.onDetachedFromWindow()
+    }
 
     private fun roundedBox(fill: Int, radiusDp: Float, strokeCol: Int = 0, strokeDp: Float = 1f) =
         GradientDrawable().apply {
@@ -614,13 +694,14 @@ internal class HomeView(
     private val menu = ImageButton(context).apply {
         setImageResource(R.drawable.more)
         setColorFilter(textPrimary)
-        background = circleBox(0xFF17171A.toInt(), borderColor)
+        background = circleBox(0x22FFFFFF, glassBorder)
         scaleType = ImageView.ScaleType.CENTER_INSIDE
         val pad = context.dp(12)
         setPadding(pad, pad, pad, pad)
         contentDescription = context.getString(R.string.more_options)
         filterTouchesWhenObscured = true
         setOnClickListener { options(it) }
+        attachGentlePressScale(this)
     }
 
     private val accessBanner = TextView(context).apply {
@@ -689,25 +770,26 @@ internal class HomeView(
     }
 
     private val resumeBanner = LinearLayout(context).apply {
-        orientation = VERTICAL
-        background = roundedBox(surfaceColor, 18f, subtleBorder)
-        setPadding(context.dp(14), context.dp(12), context.dp(10), context.dp(4))
+        orientation = LinearLayout.VERTICAL
+        background = roundedBox(0xCC19191E.toInt(), 24f, glassSoftBorder)
+        elevation = context.dp(6).toFloat()
+        setPadding(context.dp(16), context.dp(14), context.dp(12), context.dp(6))
         addView(resumeGoalText, MATCH_PARENT, WRAP_CONTENT)
-        addView(resumeMetaText, LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(2) })
+        addView(resumeMetaText, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(3) })
         addView(
             LinearLayout(context).apply {
-                orientation = HORIZONTAL
+                orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.END or Gravity.CENTER_VERTICAL
                 addView(discardBtn, WRAP_CONTENT, WRAP_CONTENT)
                 addView(resumeBtn, WRAP_CONTENT, WRAP_CONTENT)
             },
-            LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(2) }
+            LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(2) }
         )
         visibility = GONE
     }
 
     private val emptyState = LinearLayout(context).apply {
-        orientation = VERTICAL
+        orientation = LinearLayout.VERTICAL
         gravity = Gravity.CENTER
         setPadding(context.dp(20), context.dp(56), context.dp(20), context.dp(32))
         addView(
@@ -730,7 +812,7 @@ internal class HomeView(
                 gravity = Gravity.CENTER
                 setLineSpacing(context.dp(3).toFloat(), 1f)
             },
-            LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(8) }
+            LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(8) }
         )
     }
 
@@ -740,15 +822,15 @@ internal class HomeView(
         setTextColor(textPrimary)
         setTextIsSelectable(true)
         setLineSpacing(context.dp(3).toFloat(), 1f)
-        setPadding(context.dp(16), context.dp(11), context.dp(16), context.dp(11))
-        background = roundedBox(userBubbleColor, 24f, borderColor)
+        setPadding(context.dp(16), context.dp(12), context.dp(16), context.dp(12))
+        background = roundedBox(userBubbleColor, 24f)
     }
 
     private val userBubbleContainer = LinearLayout(context).apply {
-        orientation = HORIZONTAL
+        orientation = LinearLayout.HORIZONTAL
         gravity = Gravity.END
-        addView(View(context), LayoutParams(0, 0, 0.14f))
-        addView(userBubbleText, LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
+        addView(View(context), LinearLayout.LayoutParams(0, 0, 0.14f))
+        addView(userBubbleText, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
         visibility = GONE
     }
 
@@ -785,22 +867,22 @@ internal class HomeView(
     }
 
     private val checklistList = LinearLayout(context).apply {
-        orientation = VERTICAL
+        orientation = LinearLayout.VERTICAL
     }
 
     private val checklistSection = LinearLayout(context).apply {
-        orientation = VERTICAL
+        orientation = LinearLayout.VERTICAL
         addView(
             LinearLayout(context).apply {
-                orientation = HORIZONTAL
+                orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
-                addView(checklistHeaderTitle, LayoutParams(0, WRAP_CONTENT, 1f))
+                addView(checklistHeaderTitle, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
                 addView(clearChecklistBtn, WRAP_CONTENT, WRAP_CONTENT)
             },
             MATCH_PARENT,
             WRAP_CONTENT
         )
-        addView(checklistList, LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(4) })
+        addView(checklistList, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(4) })
         visibility = GONE
     }
 
@@ -849,21 +931,21 @@ internal class HomeView(
     }
 
     private val voiceCard = LinearLayout(context).apply {
-        orientation = VERTICAL
+        orientation = LinearLayout.VERTICAL
         setPadding(context.dp(14), context.dp(10), context.dp(14), context.dp(10))
         background = roundedBox(surfaceColor, 16f, borderColor)
         addView(
             LinearLayout(context).apply {
-                orientation = HORIZONTAL
+                orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
-                addView(voiceStateText, LayoutParams(0, WRAP_CONTENT, 1f))
-                addView(voiceBars, LayoutParams(context.dp(44), context.dp(18)))
+                addView(voiceStateText, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+                addView(voiceBars, LinearLayout.LayoutParams(context.dp(44), context.dp(18)))
             },
             MATCH_PARENT,
             WRAP_CONTENT
         )
-        addView(transcriptView, LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(4) })
-        addView(queueView, LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(4) })
+        addView(transcriptView, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(4) })
+        addView(queueView, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(4) })
         visibility = GONE
     }
 
@@ -881,14 +963,14 @@ internal class HomeView(
     )
 
     private val questionCard = LinearLayout(context).apply {
-        orientation = VERTICAL
+        orientation = LinearLayout.VERTICAL
         setPadding(context.dp(14), context.dp(12), context.dp(14), context.dp(12))
         background = roundedBox(0xFF191714.toInt(), 18f, 0xFF5A431B.toInt())
         addView(questionText, MATCH_PARENT, WRAP_CONTENT)
-        addView(answerField, LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(8) })
+        addView(answerField, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(8) })
         addView(
             LinearLayout(context).apply {
-                orientation = HORIZONTAL
+                orientation = LinearLayout.HORIZONTAL
                 addView(
                     darkChipButton(context.getString(R.string.send_answer)) {
                         val txt = answerField.text.toString().trim()
@@ -897,14 +979,14 @@ internal class HomeView(
                             onSubmitAnswer(txt)
                         }
                     },
-                    LayoutParams(0, WRAP_CONTENT, 1f).apply { marginEnd = context.dp(8) }
+                    LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginEnd = context.dp(8) }
                 )
                 addView(
                     darkChipButton(context.getString(R.string.mic_button)) { onMicTap() },
-                    LayoutParams(0, WRAP_CONTENT, 1f)
+                    LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f)
                 )
             },
-            LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(8) }
+            LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(8) }
         )
         visibility = GONE
     }
@@ -995,12 +1077,12 @@ internal class HomeView(
     }
 
     private val settingsPanel = LinearLayout(context).apply {
-        orientation = VERTICAL
+        orientation = LinearLayout.VERTICAL
         setPadding(context.dp(16), context.dp(14), context.dp(16), context.dp(16))
         background = roundedBox(surfaceColor, 20f, borderColor)
         addView(
             LinearLayout(context).apply {
-                orientation = HORIZONTAL
+                orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
                 addView(
                     TextView(context).apply {
@@ -1009,7 +1091,7 @@ internal class HomeView(
                         typeface = Typeface.create(Typeface.SANS_SERIF, 600, false)
                         setTextColor(textPrimary)
                     },
-                    LayoutParams(0, WRAP_CONTENT, 1f)
+                    LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f)
                 )
                 addView(
                     TextView(context).apply {
@@ -1031,19 +1113,19 @@ internal class HomeView(
             MATCH_PARENT,
             WRAP_CONTENT
         )
-        addView(sectionHeader(R.string.provider_settings_title), LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(8) })
-        addView(sectionHeader(R.string.api_key_label), LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(8) })
-        addView(apiKeyField, LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(6) })
-        addView(sectionHeader(R.string.model_label), LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(10) })
-        addView(modelField, LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(6) })
-        addView(sectionHeader(R.string.groq_api_key_label), LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(12) })
-        addView(groqApiKeyField, LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(6) })
-        addView(sectionHeader(R.string.groq_model_label), LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(10) })
-        addView(groqModelField, LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(6) })
-        addView(sectionHeader(R.string.openrouter_api_key_label), LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(12) })
-        addView(openRouterApiKeyField, LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(6) })
-        addView(sectionHeader(R.string.openrouter_model_label), LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(10) })
-        addView(openRouterModelField, LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(6) })
+        addView(sectionHeader(R.string.provider_settings_title), LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(8) })
+        addView(sectionHeader(R.string.api_key_label), LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(8) })
+        addView(apiKeyField, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(6) })
+        addView(sectionHeader(R.string.model_label), LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(10) })
+        addView(modelField, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(6) })
+        addView(sectionHeader(R.string.groq_api_key_label), LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(12) })
+        addView(groqApiKeyField, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(6) })
+        addView(sectionHeader(R.string.groq_model_label), LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(10) })
+        addView(groqModelField, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(6) })
+        addView(sectionHeader(R.string.openrouter_api_key_label), LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(12) })
+        addView(openRouterApiKeyField, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(6) })
+        addView(sectionHeader(R.string.openrouter_model_label), LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(10) })
+        addView(openRouterModelField, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(6) })
         addView(
             TextView(context).apply {
                 text = context.getString(R.string.sharing_notice)
@@ -1052,56 +1134,56 @@ internal class HomeView(
                 setTextColor(textSecondary)
                 setLineSpacing(context.dp(2).toFloat(), 1f)
             },
-            LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(8) }
+            LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(8) }
         )
         addView(
             View(context).apply { setBackgroundColor(borderColor) },
-            LayoutParams(MATCH_PARENT, context.dp(1).coerceAtLeast(1)).apply { topMargin = context.dp(14); bottomMargin = context.dp(10) }
+            LinearLayout.LayoutParams(MATCH_PARENT, context.dp(1).coerceAtLeast(1)).apply { topMargin = context.dp(14); bottomMargin = context.dp(10) }
         )
         addView(sectionHeader(R.string.voice_settings_title), MATCH_PARENT, WRAP_CONTENT)
         addView(wakeSwitch, MATCH_PARENT, WRAP_CONTENT)
         addView(screenOffSwitch, MATCH_PARENT, WRAP_CONTENT)
         addView(bootSwitch, MATCH_PARENT, WRAP_CONTENT)
         addView(voiceQuestionsSwitch, MATCH_PARENT, WRAP_CONTENT)
-        addView(wakeStatusLabel, LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(4) })
-        addView(sectionHeader(R.string.setting_language), LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(10) })
+        addView(wakeStatusLabel, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(4) })
+        addView(sectionHeader(R.string.setting_language), LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(10) })
         addView(
             LinearLayout(context).apply {
-                orientation = HORIZONTAL
-                addView(langEnBtn, LayoutParams(0, WRAP_CONTENT, 1f).apply { marginEnd = context.dp(6) })
-                addView(langHiBtn, LayoutParams(0, WRAP_CONTENT, 1f).apply { marginEnd = context.dp(6) })
-                addView(langAsBtn, LayoutParams(0, WRAP_CONTENT, 1f))
+                orientation = LinearLayout.HORIZONTAL
+                addView(langEnBtn, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginEnd = context.dp(6) })
+                addView(langHiBtn, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginEnd = context.dp(6) })
+                addView(langAsBtn, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
             },
-            LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(6) }
+            LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(6) }
         )
-        addView(sectionHeader(R.string.setting_sensitivity), LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(10) })
+        addView(sectionHeader(R.string.setting_sensitivity), LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(10) })
         addView(
             LinearLayout(context).apply {
-                orientation = HORIZONTAL
-                addView(sensLowBtn, LayoutParams(0, WRAP_CONTENT, 1f).apply { marginEnd = context.dp(6) })
-                addView(sensMedBtn, LayoutParams(0, WRAP_CONTENT, 1f).apply { marginEnd = context.dp(6) })
-                addView(sensHighBtn, LayoutParams(0, WRAP_CONTENT, 1f))
+                orientation = LinearLayout.HORIZONTAL
+                addView(sensLowBtn, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginEnd = context.dp(6) })
+                addView(sensMedBtn, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginEnd = context.dp(6) })
+                addView(sensHighBtn, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
             },
-            LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(6) }
+            LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(6) }
         )
-        addView(ttsVoiceLabel, LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(10) })
+        addView(ttsVoiceLabel, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(10) })
         addView(
             LinearLayout(context).apply {
-                orientation = HORIZONTAL
+                orientation = LinearLayout.HORIZONTAL
                 addView(
                     darkChipButton(context.getString(R.string.setting_tts_voice)) { onPickTtsVoice() },
-                    LayoutParams(0, WRAP_CONTENT, 1f).apply { marginEnd = context.dp(6) }
+                    LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginEnd = context.dp(6) }
                 )
                 addView(
                     darkChipButton(context.getString(R.string.test_voice)) { onTestTts() },
-                    LayoutParams(0, WRAP_CONTENT, 1f)
+                    LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f)
                 )
             },
-            LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(6) }
+            LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(6) }
         )
         addView(
             darkChipButton(context.getString(R.string.clear_session_menu)) { onClearSession() },
-            LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(10) }
+            LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(10) }
         )
         addView(
             TextView(context).apply {
@@ -1111,9 +1193,9 @@ internal class HomeView(
                 setTextColor(textSecondary)
                 setLineSpacing(context.dp(2).toFloat(), 1f)
             },
-            LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(10) }
+            LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(10) }
         )
-        addView(widgetOffer, LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(6) })
+        addView(widgetOffer, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(6) })
         visibility = GONE
     }
 
@@ -1149,7 +1231,7 @@ internal class HomeView(
         typeface = Typeface.create(Typeface.SANS_SERIF, 600, false)
         setTextColor(textPrimary)
         gravity = Gravity.CENTER
-        background = circleBox(0xFF28282E.toInt(), subtleBorder)
+        background = circleBox(0x1EFFFFFF, glassBorder)
     }
 
     private val micButton = FrameLayout(context).apply {
@@ -1160,15 +1242,16 @@ internal class HomeView(
         contentDescription = context.getString(R.string.mic_button)
         addView(micButtonInner, FrameLayout.LayoutParams(context.dp(36), context.dp(36), Gravity.CENTER))
         setOnClickListener { onMicTap() }
+        attachGentlePressScale(this)
     }
 
     private val startButtonInner = TextView(context).apply {
         text = "↑"
         textSize = 18f
         typeface = Typeface.create(Typeface.SANS_SERIF, 700, false)
-        setTextColor(bgColor)
+        setTextColor(Color.BLACK)
         gravity = Gravity.CENTER
-        background = circleBox(textPrimary)
+        background = circleBox(Color.WHITE)
     }
 
     private val startButton = FrameLayout(context).apply {
@@ -1189,14 +1272,15 @@ internal class HomeView(
                 openRouterModelField.text.toString()
             )
         }
+        attachGentlePressScale(this)
     }
 
     private val stopButtonInner = TextView(context).apply {
         text = "■"
-        textSize = 13f
+        textSize = 12f
         setTextColor(errCoral)
         gravity = Gravity.CENTER
-        background = circleBox(0xFF2A1617.toInt(), errCoral)
+        background = circleBox(0x2EFF453A, 0x66FF453A)
     }
 
     private val stopButton = FrameLayout(context).apply {
@@ -1207,92 +1291,109 @@ internal class HomeView(
         contentDescription = context.getString(R.string.stop_session)
         addView(stopButtonInner, FrameLayout.LayoutParams(context.dp(36), context.dp(36), Gravity.CENTER))
         setOnClickListener { onStop() }
+        attachGentlePressScale(this)
         visibility = GONE
     }
 
     private val sessionScroll = ScrollView(context).apply {
         isVerticalScrollBarEnabled = false
         isFillViewport = true
+        clipToPadding = false
     }
 
     private val sessionContent = LinearLayout(context).apply {
-        orientation = VERTICAL
-        setPadding(context.dp(16), context.dp(8), context.dp(16), context.dp(16))
-        addView(accessBanner, LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = context.dp(10) })
-        addView(noticeBanner, LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = context.dp(10) })
-        addView(resumeBanner, LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = context.dp(14) })
-        addView(settingsPanel, LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = context.dp(14) })
-        addView(voiceCard, LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = context.dp(12) })
-        addView(questionCard, LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = context.dp(12) })
+        orientation = LinearLayout.VERTICAL
+        setPadding(context.dp(16), context.dp(76), context.dp(16), context.dp(106))
+        addView(accessBanner, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = context.dp(10) })
+        addView(noticeBanner, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = context.dp(10) })
+        addView(resumeBanner, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = context.dp(14) })
+        addView(settingsPanel, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = context.dp(14) })
+        addView(voiceCard, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = context.dp(12) })
+        addView(questionCard, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = context.dp(12) })
         addView(emptyState, MATCH_PARENT, WRAP_CONTENT)
-        addView(userBubbleContainer, LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = context.dp(14) })
-        addView(agentProgressText, LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = context.dp(12) })
-        addView(checklistSection, LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = context.dp(16) })
-        addView(reportLabel, LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = context.dp(4) })
-        addView(reportView, LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = context.dp(12) })
+        addView(userBubbleContainer, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = context.dp(14) })
+        addView(agentProgressText, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = context.dp(12) })
+        addView(checklistSection, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = context.dp(16) })
+        addView(reportLabel, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = context.dp(4) })
+        addView(reportView, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = context.dp(12) })
+    }
+
+    private fun syncScrollPaddingForBars() {
+        val topPad = if (topBarFloat.height > 0) topBarFloat.height + context.dp(14) else context.dp(78)
+        val botPad = if (composerDockFloat.height > 0) composerDockFloat.height + context.dp(16) else context.dp(108)
+        if (sessionContent.paddingTop != topPad || sessionContent.paddingBottom != botPad) {
+            sessionContent.setPadding(context.dp(16), topPad, context.dp(16), botPad)
+        }
     }
 
     init {
-        orientation = VERTICAL
         setBackgroundColor(bgColor)
 
-        // Slim top bar.
-        val topBar = LinearLayout(context).apply {
-            orientation = HORIZONTAL
+        // Hero scrollable session area fills full height so content scrolls under frosted bars.
+        sessionScroll.addView(sessionContent, MATCH_PARENT, WRAP_CONTENT)
+        addView(sessionScroll, LayoutParams(MATCH_PARENT, MATCH_PARENT))
+
+        // Floating frosted top bar.
+        topBarFloat = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(context.dp(16), context.dp(8), context.dp(12), context.dp(8))
+            setPadding(context.dp(14), context.dp(8), context.dp(8), context.dp(8))
+            background = roundedBox(glassTopFill, 28f, glassBorder)
+            elevation = context.dp(8).toFloat()
             addView(
                 context.still(),
-                LayoutParams(context.dp(28), context.dp(28)).apply { marginEnd = context.dp(10) }
+                LinearLayout.LayoutParams(context.dp(26), context.dp(26)).apply { marginEnd = context.dp(10) }
             )
             addView(
                 LinearLayout(context).apply {
-                    orientation = VERTICAL
-                    addView(
-                        TextView(context).apply {
-                            text = context.getString(R.string.app_name)
-                            textSize = 16f
-                            setTextColor(textPrimary)
-                            typeface = Typeface.create(Typeface.SANS_SERIF, 600, false)
-                            isAccessibilityHeading = true
-                        },
-                        WRAP_CONTENT,
-                        WRAP_CONTENT
-                    )
+                    orientation = LinearLayout.VERTICAL
+                    addView(wordmarkView, WRAP_CONTENT, WRAP_CONTENT)
                     addView(topStatusSubtitle, WRAP_CONTENT, WRAP_CONTENT)
                 },
-                LayoutParams(0, WRAP_CONTENT, 1f)
+                LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f)
             )
-            addView(menu, LayoutParams(context.dp(48), context.dp(48)))
+            addView(menu, LinearLayout.LayoutParams(context.dp(48), context.dp(48)))
         }
-        addView(topBar, MATCH_PARENT, WRAP_CONTENT)
-        addView(View(context).apply { setBackgroundColor(0xFF1C1C20.toInt()) }, MATCH_PARENT, context.dp(1).coerceAtLeast(1))
+        addView(
+            topBarFloat,
+            LayoutParams(MATCH_PARENT, WRAP_CONTENT, Gravity.TOP).apply {
+                leftMargin = context.dp(10)
+                rightMargin = context.dp(10)
+                topMargin = context.dp(6)
+            }
+        )
 
-        // Hero scrollable session area.
-        sessionScroll.addView(sessionContent, MATCH_PARENT, WRAP_CONTENT)
-        addView(sessionScroll, LayoutParams(MATCH_PARENT, 0, 1f))
-
-        // Pinned bottom composer area.
+        // Floating frosted bottom pill composer.
         val composerPill = LinearLayout(context).apply {
-            orientation = HORIZONTAL
+            orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.BOTTOM
             setPadding(context.dp(8), context.dp(4), context.dp(4), context.dp(4))
-            background = roundedBox(composerFill, 26f, subtleBorder)
-            addView(commandField, LayoutParams(0, WRAP_CONTENT, 1f))
-            addView(micButton, LayoutParams(context.dp(48), context.dp(48)))
-            addView(startButton, LayoutParams(context.dp(48), context.dp(48)))
-            addView(stopButton, LayoutParams(context.dp(48), context.dp(48)))
+            background = roundedBox(glassComposerFill, 30f, glassBorder)
+            elevation = context.dp(10).toFloat()
+            addView(commandField, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+            addView(micButton, LinearLayout.LayoutParams(context.dp(48), context.dp(48)))
+            addView(startButton, LinearLayout.LayoutParams(context.dp(48), context.dp(48)))
+            addView(stopButton, LinearLayout.LayoutParams(context.dp(48), context.dp(48)))
         }
-        val composerDock = LinearLayout(context).apply {
-            orientation = VERTICAL
-            setPadding(context.dp(12), context.dp(4), context.dp(12), context.dp(10))
+        composerDockFloat = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
             addView(
                 statusLine,
-                LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = context.dp(6) }
+                LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = context.dp(5) }
             )
             addView(composerPill, MATCH_PARENT, WRAP_CONTENT)
         }
-        addView(composerDock, MATCH_PARENT, WRAP_CONTENT)
+        addView(
+            composerDockFloat,
+            LayoutParams(MATCH_PARENT, WRAP_CONTENT, Gravity.BOTTOM).apply {
+                leftMargin = context.dp(12)
+                rightMargin = context.dp(12)
+                bottomMargin = context.dp(10)
+            }
+        )
+
+        topBarFloat.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> syncScrollPaddingForBars() }
+        composerDockFloat.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> syncScrollPaddingForBars() }
 
         val watcher = object : TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
@@ -1384,8 +1485,14 @@ internal class HomeView(
         openRouterApiKeyField.isEnabled = !busy
         openRouterModelField.isEnabled = !busy
 
+        lastBusyState = busy
+        wordmarkView.setLivingPaused(!appInForeground || busy)
+
+        val lowerMsg = message.lowercase()
         topStatusSubtitle.text = when {
             busy -> context.getString(R.string.status_running_short)
+            lowerMsg.startsWith("stopped") || lowerMsg.contains("payment page") ->
+                context.getString(R.string.status_stopped_short)
             checklistState.resumable -> context.getString(R.string.status_paused_short)
             else -> context.getString(R.string.status_ready_short)
         }
@@ -1404,8 +1511,9 @@ internal class HomeView(
             noticeBanner.visibility = GONE
         }
 
-        // Slim inline resume banner (never auto-resumes, never blocks).
-        if (!busy && checklistState.resumable && checklistState.steps.isNotEmpty()) {
+        // Slim inline resume glass banner (never auto-resumes, never blocks).
+        val shouldShowResume = !busy && checklistState.resumable && checklistState.steps.isNotEmpty()
+        if (shouldShowResume) {
             val doneCount = checklistState.steps.count { it.status == StepStatus.DONE }
             resumeGoalText.text = checklistState.redactedGoal.ifBlank { "Saved task" }
             val meta = buildString {
@@ -1416,9 +1524,11 @@ internal class HomeView(
             }
             resumeMetaText.text = meta
             resumeBanner.visibility = VISIBLE
+            if (!wasResumeVisible) fadeSlideIn(resumeBanner, distanceDp = 6, durationMs = 240L)
         } else {
             resumeBanner.visibility = GONE
         }
+        wasResumeVisible = shouldShowResume
 
         // Voice card (only when active/transcript/queued).
         val showVoiceCard = voiceSnap.state != VoiceStateMachine.State.IDLE ||
@@ -1496,6 +1606,8 @@ internal class HomeView(
             checklistSection.visibility = VISIBLE
         } else {
             lastRenderedStepsSignature = ""
+            seenStepIds.clear()
+            stopPulseAnimator()
             checklistList.removeAllViews()
             checklistSection.visibility = GONE
         }
@@ -1541,64 +1653,63 @@ internal class HomeView(
     }
 
     private fun renderChecklistTimeline(steps: List<ChecklistStep>) {
+        stopPulseAnimator()
         checklistList.removeAllViews()
+        var dotToPulse: View? = null
         steps.forEachIndexed { idx, step ->
             val isLast = idx == steps.lastIndex
+            val isNewStep = seenStepIds.add(step.id)
             val row = LinearLayout(context).apply {
-                orientation = HORIZONTAL
+                orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.TOP
             }
 
-            // Left timeline gutter: status dot + vertical connector line.
+            // Left timeline gutter: smaller soft status circle (18dp) + hairline connector (1px).
             val gutter = LinearLayout(context).apply {
-                orientation = VERTICAL
+                orientation = LinearLayout.VERTICAL
                 gravity = Gravity.CENTER_HORIZONTAL
             }
             val dot = TextView(context).apply {
-                textSize = 11f
+                textSize = 10f
                 gravity = Gravity.CENTER
                 typeface = Typeface.create(Typeface.SANS_SERIF, 700, false)
                 when (step.status) {
                     StepStatus.DONE -> {
                         text = "✓"
                         setTextColor(doneGreen)
-                        background = circleBox(0xFF14231A.toInt(), doneGreen)
+                        background = circleBox(0x1E30D158, 0x8030D158.toInt())
                     }
                     StepStatus.IN_PROGRESS, StepStatus.ATTEMPTING -> {
                         text = "●"
-                        textSize = 9f
+                        textSize = 8f
                         setTextColor(accentProgress)
-                        background = circleBox(0xFF132030.toInt(), accentProgress)
+                        background = circleBox(0x220A84FF, 0x990A84FF.toInt())
+                        dotToPulse = this
                     }
-                    StepStatus.FAILED -> {
+                    StepStatus.FAILED, StepStatus.BLOCKED -> {
                         text = "!"
                         setTextColor(errCoral)
-                        background = circleBox(0xFF281515.toInt(), errCoral)
-                    }
-                    StepStatus.BLOCKED -> {
-                        text = "!"
-                        setTextColor(warnAmber)
-                        background = circleBox(0xFF261E11.toInt(), warnAmber)
+                        background = circleBox(0x22FF453A, 0x88FF453A.toInt())
                     }
                     StepStatus.PENDING -> {
                         text = ""
-                        background = circleBox(Color.TRANSPARENT, 0xFF4A4A52.toInt())
+                        background = circleBox(Color.TRANSPARENT, 0x559C9CA6)
                     }
                 }
             }
-            gutter.addView(dot, LayoutParams(context.dp(20), context.dp(20)).apply { topMargin = context.dp(2) })
+            gutter.addView(dot, LinearLayout.LayoutParams(context.dp(18), context.dp(18)).apply { topMargin = context.dp(2) })
             if (!isLast) {
                 gutter.addView(
-                    View(context).apply { setBackgroundColor(borderColor) },
-                    LayoutParams(context.dp(1).coerceAtLeast(1), 0, 1f).apply { topMargin = context.dp(4); bottomMargin = context.dp(2) }
+                    View(context).apply { setBackgroundColor(timelineLineColor) },
+                    LinearLayout.LayoutParams(1, 0, 1f).apply { topMargin = context.dp(4); bottomMargin = context.dp(3) }
                 )
             }
-            row.addView(gutter, LayoutParams(context.dp(24), MATCH_PARENT).apply { marginEnd = context.dp(10) })
+            row.addView(gutter, LinearLayout.LayoutParams(context.dp(22), MATCH_PARENT).apply { marginEnd = context.dp(12) })
 
-            // Right step content: title + short note directly on background (no heavy card).
+            // Right step content: title + single-line ellipsized muted note, generous breathing room.
             val body = LinearLayout(context).apply {
-                orientation = VERTICAL
-                setPadding(0, 0, 0, if (isLast) context.dp(4) else context.dp(14))
+                orientation = LinearLayout.VERTICAL
+                setPadding(0, 0, 0, if (isLast) context.dp(6) else context.dp(18))
                 addView(
                     TextView(context).apply {
                         text = step.title
@@ -1611,14 +1722,12 @@ internal class HomeView(
                         setTextColor(
                             when (step.status) {
                                 StepStatus.PENDING -> textSecondary
-                                StepStatus.FAILED -> errCoral
-                                StepStatus.BLOCKED -> warnAmber
+                                StepStatus.FAILED, StepStatus.BLOCKED -> errCoral
                                 else -> textPrimary
                             }
                         )
                     },
-                    MATCH_PARENT,
-                    WRAP_CONTENT
+                    LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT)
                 )
                 val detailText = buildString {
                     if (step.unverified) append(context.getString(R.string.unverified_step_note))
@@ -1632,18 +1741,20 @@ internal class HomeView(
                     addView(
                         TextView(context).apply {
                             text = detailText
-                            textSize = 12f
+                            textSize = 11.5f
                             typeface = Typeface.SANS_SERIF
                             setTextColor(if (step.unverified) warnAmber else textMuted)
-                            maxLines = 2
+                            maxLines = 1
                             ellipsize = TextUtils.TruncateAt.END
                         },
-                        LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(2) }
+                        LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(3) }
                     )
                 }
             }
-            row.addView(body, LayoutParams(0, WRAP_CONTENT, 1f))
-            checklistList.addView(row, MATCH_PARENT, WRAP_CONTENT)
+            row.addView(body, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+            checklistList.addView(row, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+            if (isNewStep) fadeSlideIn(row, distanceDp = 6, durationMs = 240L)
         }
+        dotToPulse?.let { startPulseOn(it) }
     }
 }
