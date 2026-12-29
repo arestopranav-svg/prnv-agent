@@ -25,6 +25,7 @@ import android.view.WindowManager
 import android.view.accessibility.AccessibilityNodeInfo
 import android.widget.Toast
 import com.prnv.agent.AgentConfig
+import com.prnv.agent.ApiVaultStorage
 import com.prnv.agent.MainActivity
 import com.prnv.agent.R
 import com.prnv.agent.StartWidget
@@ -73,6 +74,9 @@ class PrnvForeground : Service() {
 
         private val checklistStateFlow = MutableStateFlow(SessionChecklistUiState())
         val checklistState = checklistStateFlow.asStateFlow()
+
+        private val activeSlotLabelFlow = MutableStateFlow("")
+        val activeSlotLabel = activeSlotLabelFlow.asStateFlow()
 
         fun loadSavedSessionIntoUi(context: Context): String {
             val store = SessionStore(context)
@@ -133,6 +137,7 @@ class PrnvForeground : Service() {
     private lateinit var ax: PrnvWindows
     private lateinit var screen: Rect
     private lateinit var config: AgentConfig
+    private lateinit var vaultStorage: ApiVaultStorage
     private lateinit var appCache: AppLauncherCache
     private lateinit var voiceController: VoiceController
     private lateinit var speaker: AgentSpeaker
@@ -209,6 +214,7 @@ class PrnvForeground : Service() {
             return START_NOT_STICKY
         }
         config = AgentConfig(this)
+        vaultStorage = ApiVaultStorage(this)
         sessionStore = SessionStore(this)
         val startVoice = intent?.getBooleanExtra(EXTRA_START_VOICE, false) == true
         val resumeRequested = intent?.getBooleanExtra(EXTRA_RESUME_SESSION, false) == true
@@ -229,7 +235,7 @@ class PrnvForeground : Service() {
             !startVoice && initialCommand.isEmpty() -> {
                 failEarly(getString(R.string.error_no_command)); return START_NOT_STICKY
             }
-            !config.hasAnyApiKey() -> {
+            !vaultStorage.hasAnyConfiguredKey() -> {
                 failEarly(getString(R.string.error_no_key)); return START_NOT_STICKY
             }
             buildProviderList().none { it.model.isNotBlank() } -> {
@@ -656,7 +662,7 @@ class PrnvForeground : Service() {
         return Notification.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.notification_cursor)
             .setContentTitle(getString(R.string.session_active))
-            .setContentText(statusText.take(120))
+            .setContentText(ApiKeyRedactor.redact(statusText).take(120))
             .setContentIntent(openIntent)
             .addAction(Notification.Action.Builder(null, getString(R.string.stop_agent), stopIntent).build())
             .setOngoing(true)
@@ -664,9 +670,11 @@ class PrnvForeground : Service() {
     }
 
     private fun updateStatus(text: String, dotColor: Int = 0xff459dff.toInt()) {
-        MainActivity.update(text)
-        edgeControls?.setStatus(text, dotColor)
-        getSystemService(NotificationManager::class.java)?.notify(NOTIFICATION_ID, buildNotification(text))
+        val safeText = ApiKeyRedactor.redact(text)
+        activeSlotLabelFlow.value = gate.activeProviderLabel()
+        MainActivity.update(safeText)
+        edgeControls?.setStatus(safeText, dotColor)
+        getSystemService(NotificationManager::class.java)?.notify(NOTIFICATION_ID, buildNotification(safeText))
     }
 
     fun onUserTouch() = Unit
@@ -690,17 +698,10 @@ class PrnvForeground : Service() {
         }
     }
 
-    private fun buildProviderList(): List<GeminiGate.ProviderConfig> = listOfNotNull(
-        config.apiKey.takeIf { it.isNotBlank() }?.let {
-            GeminiGate.ProviderConfig(GeminiGate.AiProvider.GEMINI, it, config.model)
-        },
-        config.groqApiKey.takeIf { it.isNotBlank() }?.let {
-            GeminiGate.ProviderConfig(GeminiGate.AiProvider.GROQ, it, config.groqModel)
-        },
-        config.openRouterApiKey.takeIf { it.isNotBlank() }?.let {
-            GeminiGate.ProviderConfig(GeminiGate.AiProvider.OPENROUTER, it, config.openRouterModel)
-        }
-    )
+    private fun buildProviderList(): List<GeminiGate.ProviderConfig> {
+        if (!::vaultStorage.isInitialized) vaultStorage = ApiVaultStorage(this)
+        return vaultStorage.loadSlots().map { GeminiGate.ProviderConfig.fromVaultSlot(it) }
+    }
 
     private suspend fun runLoop(
         command: String,
@@ -709,6 +710,7 @@ class PrnvForeground : Service() {
         resumeSession: SavedSession? = null
     ) {
         gate.resetSessionProvider(providers)
+        activeSlotLabelFlow.value = gate.activeProviderLabel()
         gate.resetTaskCounters()
         if (!::sessionStore.isInitialized) sessionStore = SessionStore(this)
         val history = mutableListOf<String>()
@@ -1150,7 +1152,7 @@ class PrnvForeground : Service() {
                 persistSession(screenPkg = tree.currentPackage, screenSummary = screenSummary)
 
                 val outcome = gate.callTurn(
-                    providers = providers,
+                    providers = buildProviderList(),
                     command = currentCommand,
                     screenshotBase64 = screenshotBase64,
                     treeSummary = tree.summaryJson,
@@ -1158,11 +1160,15 @@ class PrnvForeground : Service() {
                     findings = ReportSanitizer.capFindings(findings),
                     step = step,
                     maxSteps = AgentConstants.MAX_STEPS,
-                    sessionContext = sessionContext
+                    sessionContext = sessionContext,
+                    onSlotStateChanged = { updated ->
+                        vaultStorage.applyRuntimeSlotState(updated)
+                    }
                 ) { waitStatus ->
                     updateStatus(waitStatus, dotColor = 0xffffb74d.toInt())
                 }
-                val stepLog = "step=$step mode=$modeTag reason=$reasonTag imgKb=$imgKb calls=${gate.apiCallsCount()}"
+                activeSlotLabelFlow.value = gate.activeProviderLabel()
+                val stepLog = "step=$step slot=${gate.activeProviderLabel()} mode=$modeTag reason=$reasonTag imgKb=$imgKb calls=${gate.apiCallsCount()}"
                 Log.i(AgentConstants.LOG_TAG, stepLog)
                 VoiceDebugLog.event("step_obs", stepLog)
 
@@ -1170,17 +1176,27 @@ class PrnvForeground : Service() {
 
                 when (outcome) {
                     is GeminiClient.Outcome.Error -> {
-                        val errMsg = when (outcome.kind) {
-                            GeminiClient.ErrorKind.QUOTA_DAILY -> getString(R.string.error_daily_quota)
-                            GeminiClient.ErrorKind.MODEL_NOT_FOUND -> getString(R.string.error_model_unavailable)
-                            GeminiClient.ErrorKind.NO_KEY -> getString(R.string.error_no_key)
-                            GeminiClient.ErrorKind.WRONG_KEY -> "${getString(R.string.error_wrong_key)} (${outcome.message})"
-                            GeminiClient.ErrorKind.NO_INTERNET -> "${getString(R.string.error_no_internet)} (${outcome.message})"
-                            else -> outcome.message
-                        }
+                        val errMsg = ApiKeyRedactor.redact(
+                            when {
+                                outcome.message.startsWith("All API key slots exhausted.") -> outcome.message
+                                outcome.kind == GeminiClient.ErrorKind.QUOTA_DAILY -> outcome.message.ifBlank { getString(R.string.error_daily_quota) }
+                                outcome.kind == GeminiClient.ErrorKind.MODEL_NOT_FOUND -> getString(R.string.error_model_unavailable)
+                                outcome.kind == GeminiClient.ErrorKind.NO_KEY -> getString(R.string.error_no_key)
+                                outcome.kind == GeminiClient.ErrorKind.WRONG_KEY -> "${getString(R.string.error_wrong_key)} (${outcome.message})"
+                                outcome.kind == GeminiClient.ErrorKind.NO_INTERNET -> "${getString(R.string.error_no_internet)} (${outcome.message})"
+                                else -> outcome.message
+                            }
+                        )
                         addProblem(problems, errMsg)
                         speakIfAllowed(errMsg)
-                        completeTask(currentCommand, buildLocalReport(errMsg, findings, plainSteps, problems), errMsg)
+                        // Keep session resumable when API slots are exhausted or errored.
+                        completeTaskWithSession(
+                            currentCommand,
+                            buildLocalReport(errMsg, findings, plainSteps, problems),
+                            if (outcome.message.startsWith("All API key slots exhausted.")) "All keys exhausted" else errMsg,
+                            activeSession,
+                            ::persistSession
+                        )
                         return
                     }
                     is GeminiClient.Outcome.ReportOk -> Unit
@@ -2606,13 +2622,16 @@ class PrnvForeground : Service() {
         val reportImgKb = if (attachImage) (lastScreenshotBytes + 1023) / 1024 else 0
         updateStatus("Writing detailed report (${gate.activeProviderLabel()})…")
         val rewritten = gate.rewriteReport(
-            providers = providers,
+            providers = buildProviderList(),
             command = command,
             draftReport = draft,
             findings = uniqueFindings,
             previousActions = plainSteps.takeLast(AgentConstants.MAX_HISTORY_ITEMS),
             treeSummary = lastTree.summaryJson,
-            screenshotBase64 = reportScreenshot
+            screenshotBase64 = reportScreenshot,
+            onSlotStateChanged = { updated ->
+                vaultStorage.applyRuntimeSlotState(updated)
+            }
         ) { waitStatus ->
             updateStatus(waitStatus, dotColor = 0xffffb74d.toInt())
         }
@@ -2684,6 +2703,7 @@ class PrnvForeground : Service() {
         if (active !== this) return
         ending = true
         current.value = null
+        activeSlotLabelFlow.value = ""
         sessionJob?.cancel()
         sessionJob = null
         taskJob?.cancel()

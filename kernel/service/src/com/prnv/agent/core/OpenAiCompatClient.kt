@@ -89,6 +89,23 @@ internal class OpenAiCompatClient(
         ) { jsonText -> GeminiClient.parseReportJson(jsonText, providerLabel) }
     }
 
+    /** Sends one tiny text-only ping to verify this key/model without starting an agent task or logging the key. */
+    fun testConnection(
+        apiKey: String,
+        model: String,
+        connectionHolder: AtomicReference<HttpURLConnection?>? = null
+    ): GeminiClient.Outcome {
+        val body = JSONObject()
+            .put("model", model.trim())
+            .put("max_tokens", AgentConstants.VAULT_TEST_MAX_TOKENS)
+            .put("temperature", 0.0)
+            .put(
+                "messages",
+                JSONArray().put(JSONObject().put("role", "user").put("content", "ping"))
+            )
+        return sendPost(apiKey, model, body, connectionHolder, null) { GeminiClient.Outcome.ReportOk("OK") }
+    }
+
     private fun sendWithJsonFormatFallback(
         apiKey: String,
         model: String,
@@ -407,10 +424,9 @@ internal class OpenAiCompatClient(
 
     /** Ensure error messages never accidentally echo back bearer tokens or long keys. */
     private fun sanitizeErrorMessage(raw: String): String =
-        raw.replace(secretTokenRegex, "[redacted]").trim()
+        ApiKeyRedactor.redact(raw).trim()
 
     companion object {
         private val modelRegex = Regex("[A-Za-z0-9._/:+-]+")
-        private val secretTokenRegex = Regex("""(?:sk-[A-Za-z0-9_\-]{12,}|gsk_[A-Za-z0-9_\-]{12,}|AIza[A-Za-z0-9_\-]{12,}|Bearer\s+\S+)""")
     }
 }

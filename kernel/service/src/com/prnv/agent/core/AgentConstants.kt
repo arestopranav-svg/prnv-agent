@@ -122,6 +122,17 @@ internal object AgentConstants {
     const val PAYMENT_PAGE_MIN_WEAK_SIGNALS = 2
     const val SPLASH_TOTAL_MS = 1_320L
 
+    // Update 5 Multi-Key API Vault & rotation limits.
+    const val VAULT_GEMINI_SLOTS = 6
+    const val VAULT_GROQ_SLOTS = 3
+    const val VAULT_OPENROUTER_SLOTS = 3
+    const val VAULT_COOLDOWN_RATE_LIMIT_MS = 60_000L
+    const val VAULT_COOLDOWN_DAILY_MS = 3_600_000L
+    const val VAULT_COOLDOWN_MAX_MS = 3_600_000L
+    const val VAULT_TIMEOUT_RETRIES_PER_SLOT = 1
+    const val VAULT_MAX_ATTEMPTS_PER_STEP = 14
+    const val VAULT_TEST_MAX_TOKENS = 4
+
     // Edge bubble & overlay dimensions.
     const val EDGE_BUBBLE_DP = 38
     const val ANNOUNCEMENT_MS = 2_400L

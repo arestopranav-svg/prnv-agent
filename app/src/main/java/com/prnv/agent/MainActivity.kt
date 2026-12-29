@@ -30,6 +30,7 @@ import android.widget.Toast
 import android.window.OnBackInvokedCallback
 import android.window.OnBackInvokedDispatcher
 import androidx.activity.ComponentActivity
+import com.prnv.agent.art.ApiKeysView
 import com.prnv.agent.art.HomeView
 import com.prnv.agent.art.OlentuSplashOverlay
 import com.prnv.agent.art.SetupView
@@ -39,6 +40,8 @@ import com.prnv.agent.art.glass.GlassConfig
 import com.prnv.agent.art.glass.GlassDialogHelper
 import com.prnv.agent.art.glass.LiquidBackgroundView
 import com.prnv.agent.core.AgentSpeaker
+import com.prnv.agent.core.ApiVaultPolicy
+import com.prnv.agent.core.GeminiGate
 import com.prnv.agent.core.OnDeviceWakeWordEngine
 import com.prnv.agent.core.PrnvForeground
 import com.prnv.agent.core.PrnvWindows
@@ -53,10 +56,12 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
-    private enum class Page { WELCOME, ACCESS, HOME }
+    private enum class Page { WELCOME, ACCESS, HOME, API_KEYS }
     private enum class AccessStep { INTRO, GUIDE, RETRY }
 
     private val config by lazy { AgentConfig(applicationContext) }
+    private val vault by lazy { ApiVaultStorage(applicationContext) }
+    private val testGate = GeminiGate()
     private val setup by lazy { getSharedPreferences("setup", MODE_PRIVATE) }
     private val live get() = PrnvForeground.active != null
     private val connected get() = PrnvWindows.instance != null
@@ -73,7 +78,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var container: ScrollView
     private lateinit var homeHost: FrameLayout
     private lateinit var pages: FrameLayout
-    private val current get() = if (::page.isInitialized && page == Page.HOME) homeHost.getChildAt(homeHost.childCount - 1) else pages.getChildAt(pages.childCount - 1)
+    private val current get() = if (::page.isInitialized && (page == Page.HOME || page == Page.API_KEYS)) homeHost.getChildAt(homeHost.childCount - 1) else pages.getChildAt(pages.childCount - 1)
     private lateinit var page: Page
     private var unwrapped = false
     private var accessStep = AccessStep.INTRO
@@ -88,6 +93,7 @@ class MainActivity : ComponentActivity() {
     private val uiScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var voiceUiJob: Job? = null
     private var checklistUiJob: Job? = null
+    private var slotLabelUiJob: Job? = null
     private var splashOverlay: OlentuSplashOverlay? = null
     private val speaker by lazy { AgentSpeaker(this) }
 
@@ -127,6 +133,7 @@ class MainActivity : ComponentActivity() {
         rootView.addView(homeHost, MATCH_PARENT, MATCH_PARENT)
         setContentView(rootView)
 
+        vault.ensureMigrated()
         PrnvForeground.loadSavedSessionIntoUi(this)
 
         unwrapped = state?.getBoolean("unwrapped") == true
@@ -198,15 +205,10 @@ class MainActivity : ComponentActivity() {
                 onStart = ::startAgent,
                 onStop = ::stopAgent,
                 onMicTap = ::onMicButtonTapped,
-                onSaveConfig = { command, apiKey, model, groqApiKey, groqModel, openRouterApiKey, openRouterModel ->
+                onSaveCommand = { command ->
                     config.lastCommand = command
-                    config.apiKey = apiKey
-                    config.model = model
-                    config.groqApiKey = groqApiKey
-                    config.groqModel = groqModel
-                    config.openRouterApiKey = openRouterApiKey
-                    config.openRouterModel = openRouterModel
                 },
+                onOpenApiKeys = { show(Page.API_KEYS) },
                 onOpenAccessibility = {
                     accessStep = AccessStep.INTRO
                     show(Page.ACCESS)
@@ -244,18 +246,32 @@ class MainActivity : ComponentActivity() {
                 onClearSession = ::clearSavedSessions,
                 options = ::options
             ).apply {
-                setInitialValues(
-                    config.lastCommand,
-                    config.apiKey,
-                    config.model,
-                    config.groqApiKey,
-                    config.groqModel,
-                    config.openRouterApiKey,
-                    config.openRouterModel
-                )
+                setInitialCommand(config.lastCommand)
+            }
+            Page.API_KEYS -> ApiKeysView(
+                context = this,
+                onBack = { show(Page.HOME) },
+                onSaveSlot = { provider, index, newApiKey, model, enabled ->
+                    vault.updateSlot(provider, index, newApiKey, model, enabled)
+                },
+                onClearSlot = { provider, index ->
+                    vault.clearSlot(provider, index)
+                },
+                onToggleSlot = { provider, index, enabled ->
+                    vault.updateSlot(provider, index, enabled = enabled)
+                },
+                onTestSlot = { slot, callback ->
+                    uiScope.launch {
+                        val outcome = testGate.testSlot(slot)
+                        val (ok, msg) = ApiVaultPolicy.formatTestResult(outcome)
+                        callback(ok, msg)
+                    }
+                }
+            ).apply {
+                bindSlots(vault.loadSlots())
             }
         }
-        if (next == Page.HOME) {
+        if (next == Page.HOME || next == Page.API_KEYS) {
             liquidBackground.setActive(false)
             liquidBackground.visibility = View.GONE
             rootView.setBackgroundColor(0xFF0A0A0D.toInt())
@@ -292,7 +308,7 @@ class MainActivity : ComponentActivity() {
             container.scrollTo(0, 0)
         }
         onBackInvokedDispatcher.unregisterOnBackInvokedCallback(back)
-        if (next == Page.ACCESS) {
+        if (next == Page.ACCESS || next == Page.API_KEYS) {
             onBackInvokedDispatcher.registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT, back)
         }
         refresh()
@@ -319,6 +335,7 @@ class MainActivity : ComponentActivity() {
                     }
                 }
             }
+            Page.API_KEYS -> show(Page.HOME)
             else -> Unit
         }
     }
@@ -374,6 +391,9 @@ class MainActivity : ComponentActivity() {
                     offerWidget = offerWidget || StartWidget.takeOffer(this, setup)
                 }
                 val status = if (controlsWait.deadline != 0L) getString(R.string.controls_wait) else message
+                val slots = vault.loadSlots()
+                val slotSummary = ApiVaultPolicy.readySummary(slots, System.currentTimeMillis())
+                val activeSlot = PrnvForeground.activeSlotLabel.value
                 view.show(
                     live = live,
                     pending = pendingStart,
@@ -383,51 +403,29 @@ class MainActivity : ComponentActivity() {
                     voiceSnap = VoiceStateMachine.ui.value,
                     checklistState = PrnvForeground.checklistState.value,
                     config = config,
+                    apiKeysSummary = slotSummary,
+                    activeSlotLabel = activeSlot,
                     addWidget = if (offerWidget) ::addWidget else null
                 )
+            }
+            is ApiKeysView -> {
+                view.bindSlots(vault.loadSlots())
             }
         }
     }
 
-    private fun startAgent(
-        rawCommand: String,
-        rawApiKey: String,
-        rawModel: String,
-        rawGroqApiKey: String,
-        rawGroqModel: String,
-        rawOpenRouterApiKey: String,
-        rawOpenRouterModel: String
-    ) {
+    private fun startAgent(rawCommand: String) {
         if (live || pendingStart) return
         val command = rawCommand.trim()
-        val apiKey = rawApiKey.trim()
-        val model = rawModel.trim().ifEmpty { AgentConfig.DEFAULT_MODEL }
-        val groqApiKey = rawGroqApiKey.trim()
-        val groqModel = rawGroqModel.trim().ifEmpty { AgentConfig.DEFAULT_GROQ_MODEL }
-        val openRouterApiKey = rawOpenRouterApiKey.trim()
-        val openRouterModel = rawOpenRouterModel.trim().ifEmpty { AgentConfig.DEFAULT_OPENROUTER_MODEL }
-
         config.lastCommand = command
-        config.apiKey = apiKey
-        config.model = model
-        config.groqApiKey = groqApiKey
-        config.groqModel = groqModel
-        config.openRouterApiKey = openRouterApiKey
-        config.openRouterModel = openRouterModel
 
         if (command.isEmpty()) {
             showError(getString(R.string.error_no_command))
             return refresh()
         }
-        if (!config.hasAnyApiKey()) {
-            (current as? HomeView)?.setSettingsExpanded(true)
+        if (!vault.hasAnyConfiguredKey()) {
             showError(getString(R.string.error_no_key))
-            return refresh()
-        }
-        if (model.isEmpty()) {
-            (current as? HomeView)?.setSettingsExpanded(true)
-            showError(getString(R.string.error_no_model))
-            return refresh()
+            return show(Page.API_KEYS)
         }
         if (!controlsEnabled) {
             showError(getString(R.string.error_access_off))
@@ -450,10 +448,9 @@ class MainActivity : ComponentActivity() {
 
     private fun resumeSavedSession() {
         if (live || pendingStart) return
-        if (!config.hasAnyApiKey()) {
-            (current as? HomeView)?.setSettingsExpanded(true)
+        if (!vault.hasAnyConfiguredKey()) {
             showError(getString(R.string.error_no_key))
-            return refresh()
+            return show(Page.API_KEYS)
         }
         if (!controlsEnabled) {
             showError(getString(R.string.error_access_off))
@@ -711,15 +708,7 @@ class MainActivity : ComponentActivity() {
         pendingStart = false
         show(Page.HOME)
         if (resumeStart && pendingCommand.isNotBlank()) {
-            startAgent(
-                pendingCommand,
-                config.apiKey,
-                config.model,
-                config.groqApiKey,
-                config.groqModel,
-                config.openRouterApiKey,
-                config.openRouterModel
-            )
+            startAgent(pendingCommand)
         }
     }
 
@@ -763,6 +752,10 @@ class MainActivity : ComponentActivity() {
         val options = PopupMenu(this, anchor, Gravity.END, 0, R.style.GlassPopupMenu)
         val home = current as? HomeView
         if (home != null) {
+            options.menu.add(R.string.api_keys_menu).setOnMenuItemClickListener {
+                show(Page.API_KEYS)
+                true
+            }
             val label = if (home.isSettingsExpanded()) "Hide settings" else getString(R.string.settings_menu)
             options.menu.add(label).setOnMenuItemClickListener {
                 home.setSettingsExpanded(!home.isSettingsExpanded())
@@ -816,6 +809,7 @@ class MainActivity : ComponentActivity() {
         visible.value = this
         if (!live) PrnvForeground.loadSavedSessionIntoUi(this)
         (current as? HomeView)?.setAppForeground(true)
+        (current as? ApiKeysView)?.startTicker()
         refresh()
         voiceUiJob?.cancel()
         voiceUiJob = uiScope.launch {
@@ -824,6 +818,10 @@ class MainActivity : ComponentActivity() {
         checklistUiJob?.cancel()
         checklistUiJob = uiScope.launch {
             PrnvForeground.checklistState.collect { refresh() }
+        }
+        slotLabelUiJob?.cancel()
+        slotLabelUiJob = uiScope.launch {
+            PrnvForeground.activeSlotLabel.collect { refresh() }
         }
         if (intent?.getBooleanExtra(EXTRA_START_WAKE_PROMPT, false) == true) {
             intent.removeExtra(EXTRA_START_WAKE_PROMPT)
@@ -835,16 +833,8 @@ class MainActivity : ComponentActivity() {
             widgetStart = false
             if (page == Page.HOME && !live && !pendingStart) {
                 dialog?.dismiss()
-                if (config.lastCommand.isNotBlank() && config.hasAnyApiKey()) {
-                    startAgent(
-                        config.lastCommand,
-                        config.apiKey,
-                        config.model,
-                        config.groqApiKey,
-                        config.groqModel,
-                        config.openRouterApiKey,
-                        config.openRouterModel
-                    )
+                if (config.lastCommand.isNotBlank() && vault.hasAnyConfiguredKey()) {
+                    startAgent(config.lastCommand)
                 }
             }
         }
@@ -855,7 +845,10 @@ class MainActivity : ComponentActivity() {
         voiceUiJob = null
         checklistUiJob?.cancel()
         checklistUiJob = null
+        slotLabelUiJob?.cancel()
+        slotLabelUiJob = null
         (current as? HomeView)?.setAppForeground(false)
+        (current as? ApiKeysView)?.stopTicker()
         main.removeCallbacks(reconnectTimeout)
         popup?.dismiss()
         offerWidget = false

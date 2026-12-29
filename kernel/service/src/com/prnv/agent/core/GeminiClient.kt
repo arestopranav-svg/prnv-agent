@@ -122,6 +122,30 @@ internal class GeminiClient {
         return sendPost(apiKey, model, body, connectionHolder, onHttpRequestSent) { raw -> parseReportResponse(raw) }
     }
 
+    /** Sends one tiny text-only ping to verify this key/model without starting an agent task or logging the key. */
+    fun testConnection(
+        apiKey: String,
+        model: String,
+        connectionHolder: AtomicReference<HttpURLConnection?>? = null
+    ): Outcome {
+        val body = JSONObject()
+            .put(
+                "contents",
+                JSONArray().put(
+                    JSONObject()
+                        .put("role", "user")
+                        .put("parts", JSONArray().put(JSONObject().put("text", "ping")))
+                )
+            )
+            .put(
+                "generationConfig",
+                JSONObject()
+                    .put("maxOutputTokens", AgentConstants.VAULT_TEST_MAX_TOKENS)
+                    .put("temperature", 0.0)
+            )
+        return sendPost(apiKey, model, body, connectionHolder, null) { Outcome.ReportOk("OK") }
+    }
+
     private fun sendPost(
         apiKey: String,
         model: String,
@@ -316,7 +340,7 @@ internal class GeminiClient {
 
     private fun mapHttpError(code: Int, raw: String, retryAfterHeader: String?): Outcome {
         val errorObj = runCatching { JSONObject(raw).optJSONObject("error") }.getOrNull()
-        val apiMessage = errorObj?.optString("message").orEmpty()
+        val apiMessage = ApiKeyRedactor.redact(errorObj?.optString("message").orEmpty())
         val apiStatus = errorObj?.optString("status").orEmpty()
         val details = errorObj?.optJSONArray("details")
 

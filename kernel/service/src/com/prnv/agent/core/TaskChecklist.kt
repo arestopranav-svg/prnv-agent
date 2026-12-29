@@ -81,10 +81,6 @@ data class SessionChecklistUiState(
 
 internal object SessionRedactor {
     private val emailRegex = Regex("""[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}""")
-    private val secretKeyRegex = Regex(
-        """\b(?:AIza[0-9A-Za-z_\-]{12,}|sk-[0-9A-Za-z_\-]{12,}|gsk_[0-9A-Za-z_\-]{12,}|Bearer\s+[A-Za-z0-9._\-]{12,})\b""",
-        RegexOption.IGNORE_CASE
-    )
     private val keyValueSecretRegex = Regex(
         """\b(password|passwd|pwd|otp|pin|cvv|token|secret|api[_\s-]?key)\s*[:=]\s*\S+""",
         RegexOption.IGNORE_CASE
@@ -111,9 +107,10 @@ internal object SessionRedactor {
             if (safe != trimmed) removed = true
             safe + suffix
         }
-        s = secretKeyRegex.replace(s) {
+        val afterKeyRedact = ApiKeyRedactor.redact(s)
+        if (afterKeyRedact != s) {
             removed = true
-            "[redacted]"
+            s = afterKeyRedact
         }
         s = keyValueSecretRegex.replace(s) { m ->
             removed = true

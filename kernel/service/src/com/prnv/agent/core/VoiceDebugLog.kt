@@ -213,7 +213,7 @@ internal object VoiceDebugLog {
     }
 
     fun redact(raw: String): String {
-        val urlSafe = UrlHelper.redactUrlsInText(raw)
+        val urlSafe = ApiKeyRedactor.redact(UrlHelper.redactUrlsInText(raw))
         val match = typeContentRegex.find(urlSafe) ?: return urlSafe
         val verb = match.groupValues[1]
         val contentLen = match.groupValues[2].length

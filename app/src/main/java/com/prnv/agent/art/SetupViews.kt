@@ -490,26 +490,11 @@ internal class SetupView(
  */
 internal class HomeView(
     context: Context,
-    private val onStart: (
-        command: String,
-        apiKey: String,
-        model: String,
-        groqApiKey: String,
-        groqModel: String,
-        openRouterApiKey: String,
-        openRouterModel: String
-    ) -> Unit,
+    private val onStart: (command: String) -> Unit,
     private val onStop: () -> Unit,
     private val onMicTap: () -> Unit,
-    private val onSaveConfig: (
-        command: String,
-        apiKey: String,
-        model: String,
-        groqApiKey: String,
-        groqModel: String,
-        openRouterApiKey: String,
-        openRouterModel: String
-    ) -> Unit,
+    private val onSaveCommand: (command: String) -> Unit,
+    private val onOpenApiKeys: () -> Unit,
     private val onOpenAccessibility: () -> Unit,
     private val onSubmitAnswer: (String) -> Unit,
     private val onWakeToggle: (Boolean) -> Unit,
@@ -991,37 +976,20 @@ internal class HomeView(
         visibility = GONE
     }
 
-    // Preserved controls inside collapsed Settings panel (same handlers, stored keys, defaults, masked API key).
-    private val apiKeyField = darkField(
-        context.getString(R.string.api_key_hint),
-        InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD,
-        lines = 1
-    )
-    private val modelField = darkField(
-        context.getString(R.string.model_hint),
-        InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD,
-        lines = 1
-    )
-    private val groqApiKeyField = darkField(
-        context.getString(R.string.groq_api_key_hint),
-        InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD,
-        lines = 1
-    )
-    private val groqModelField = darkField(
-        AgentConfig.DEFAULT_GROQ_MODEL,
-        InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD,
-        lines = 1
-    )
-    private val openRouterApiKeyField = darkField(
-        context.getString(R.string.openrouter_api_key_hint),
-        InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD,
-        lines = 1
-    )
-    private val openRouterModelField = darkField(
-        AgentConfig.DEFAULT_OPENROUTER_MODEL,
-        InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD,
-        lines = 1
-    )
+    // API Keys live in the dedicated encrypted 12-slot vault page (never echoed as full keys here).
+    private val apiKeysSummaryLabel = TextView(context).apply {
+        textSize = 12.5f
+        typeface = Typeface.SANS_SERIF
+        setTextColor(textSecondary)
+        maxLines = 2
+        ellipsize = TextUtils.TruncateAt.END
+    }
+    private val openApiKeysBtn = darkChipButton(context.getString(R.string.open_api_keys_vault)) {
+        onOpenApiKeys()
+    }.apply {
+        background = roundedBox(0xFF1D2230.toInt(), 18f, accentProgress)
+        setTextColor(textPrimary)
+    }
     private val wakeSwitch = Switch(context).apply {
         text = context.getString(R.string.setting_wake_word)
         setTextColor(textPrimary)
@@ -1113,19 +1081,9 @@ internal class HomeView(
             MATCH_PARENT,
             WRAP_CONTENT
         )
-        addView(sectionHeader(R.string.provider_settings_title), LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(8) })
-        addView(sectionHeader(R.string.api_key_label), LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(8) })
-        addView(apiKeyField, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(6) })
-        addView(sectionHeader(R.string.model_label), LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(10) })
-        addView(modelField, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(6) })
-        addView(sectionHeader(R.string.groq_api_key_label), LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(12) })
-        addView(groqApiKeyField, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(6) })
-        addView(sectionHeader(R.string.groq_model_label), LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(10) })
-        addView(groqModelField, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(6) })
-        addView(sectionHeader(R.string.openrouter_api_key_label), LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(12) })
-        addView(openRouterApiKeyField, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(6) })
-        addView(sectionHeader(R.string.openrouter_model_label), LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(10) })
-        addView(openRouterModelField, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(6) })
+        addView(sectionHeader(R.string.api_keys_title), LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(8) })
+        addView(apiKeysSummaryLabel, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(4) })
+        addView(openApiKeysBtn, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(8) })
         addView(
             TextView(context).apply {
                 text = context.getString(R.string.sharing_notice)
@@ -1262,15 +1220,7 @@ internal class HomeView(
         contentDescription = context.getString(R.string.start_session_desc)
         addView(startButtonInner, FrameLayout.LayoutParams(context.dp(36), context.dp(36), Gravity.CENTER))
         setOnClickListener {
-            onStart(
-                commandField.text.toString(),
-                apiKeyField.text.toString(),
-                modelField.text.toString(),
-                groqApiKeyField.text.toString(),
-                groqModelField.text.toString(),
-                openRouterApiKeyField.text.toString(),
-                openRouterModelField.text.toString()
-            )
+            onStart(commandField.text.toString())
         }
         attachGentlePressScale(this)
     }
@@ -1400,25 +1350,11 @@ internal class HomeView(
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
             override fun afterTextChanged(s: Editable?) {
                 if (!suppressWatchers) {
-                    onSaveConfig(
-                        commandField.text.toString(),
-                        apiKeyField.text.toString(),
-                        modelField.text.toString(),
-                        groqApiKeyField.text.toString(),
-                        groqModelField.text.toString(),
-                        openRouterApiKeyField.text.toString(),
-                        openRouterModelField.text.toString()
-                    )
+                    onSaveCommand(commandField.text.toString())
                 }
             }
         }
         commandField.addTextChangedListener(watcher)
-        apiKeyField.addTextChangedListener(watcher)
-        modelField.addTextChangedListener(watcher)
-        groqApiKeyField.addTextChangedListener(watcher)
-        groqModelField.addTextChangedListener(watcher)
-        openRouterApiKeyField.addTextChangedListener(watcher)
-        openRouterModelField.addTextChangedListener(watcher)
     }
 
     private fun sectionHeader(resId: Int) = TextView(context).apply {
@@ -1436,23 +1372,9 @@ internal class HomeView(
         if (expanded) sessionScroll.post { sessionScroll.smoothScrollTo(0, 0) }
     }
 
-    fun setInitialValues(
-        command: String,
-        apiKey: String,
-        model: String,
-        groqApiKey: String,
-        groqModel: String,
-        openRouterApiKey: String,
-        openRouterModel: String
-    ) {
+    fun setInitialCommand(command: String) {
         suppressWatchers = true
         commandField.setText(command)
-        apiKeyField.setText(apiKey)
-        modelField.setText(model)
-        groqApiKeyField.setText(groqApiKey)
-        groqModelField.setText(groqModel)
-        openRouterApiKeyField.setText(openRouterApiKey)
-        openRouterModelField.setText(openRouterModel)
         suppressWatchers = false
     }
 
@@ -1469,6 +1391,8 @@ internal class HomeView(
         voiceSnap: VoiceStateMachine.UiSnapshot = VoiceStateMachine.UiSnapshot(),
         checklistState: SessionChecklistUiState = SessionChecklistUiState(),
         config: AgentConfig? = null,
+        apiKeysSummary: String = "",
+        activeSlotLabel: String = "",
         addWidget: (() -> Unit)? = null
     ) {
         val busy = live || pending
@@ -1478,22 +1402,21 @@ internal class HomeView(
         stopButton.isEnabled = busy
         micButton.isEnabled = true
         commandField.isEnabled = !busy
-        apiKeyField.isEnabled = !busy
-        modelField.isEnabled = !busy
-        groqApiKeyField.isEnabled = !busy
-        groqModelField.isEnabled = !busy
-        openRouterApiKeyField.isEnabled = !busy
-        openRouterModelField.isEnabled = !busy
+        openApiKeysBtn.isEnabled = true
+        apiKeysSummaryLabel.text = apiKeysSummary.ifBlank { "No ready keys" }
 
         lastBusyState = busy
         wordmarkView.setLivingPaused(!appInForeground || busy)
 
         val lowerMsg = message.lowercase()
         topStatusSubtitle.text = when {
+            busy && activeSlotLabel.isNotBlank() ->
+                "${context.getString(R.string.status_running_short)} · $activeSlotLabel"
             busy -> context.getString(R.string.status_running_short)
-            lowerMsg.startsWith("stopped") || lowerMsg.contains("payment page") ->
+            lowerMsg.startsWith("stopped") || lowerMsg.contains("payment page") || lowerMsg.contains("all api key slots exhausted") ->
                 context.getString(R.string.status_stopped_short)
             checklistState.resumable -> context.getString(R.string.status_paused_short)
+            activeSlotLabel.isNotBlank() -> activeSlotLabel
             else -> context.getString(R.string.status_ready_short)
         }
 

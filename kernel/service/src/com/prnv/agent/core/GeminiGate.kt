@@ -3,6 +3,7 @@ package com.prnv.agent.core
 import android.os.SystemClock
 import android.util.Log
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -11,14 +12,14 @@ import java.net.HttpURLConnection
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.coroutines.coroutineContext
-import kotlinx.coroutines.Job
 import kotlin.math.ceil
 
 /**
- * Single-flight gate for ALL AI provider calls (normal turns, retries, and report rewrite).
- * Order: Gemini -> Groq -> OpenRouter (skips providers with no saved key).
- * Enforces per-provider pacing windows (Gemini: 14 calls / 60s + 4.5s gap), switches
- * automatically mid-task on 429/quota/rate-limit errors, and retries when no backup remains.
+ * Single-flight gate for ALL AI provider calls (normal turns, retries, report rewrite, and slot tests).
+ * Rotation order: all eligible Gemini slots (1..6) -> Groq (1..3) -> OpenRouter (1..3).
+ * Enforces per-provider pacing, marks 429/quota slots Cooldown, marks invalid 400/401/403 slots Invalid,
+ * skips vision-unsupported slots on image steps, retries timeouts once per slot, and stops bounded.
+ * Never logs API keys.
  */
 internal class GeminiGate(
     private val geminiClient: GeminiClient = GeminiClient(),
@@ -32,17 +33,51 @@ internal class GeminiGate(
         sendTitleHeader = true
     )
 ) {
-    enum class AiProvider(val displayName: String) {
-        GEMINI("Gemini"),
-        GROQ("Groq"),
-        OPENROUTER("OpenRouter")
+    enum class AiProvider(val displayName: String, val vaultProvider: VaultProvider) {
+        GEMINI("Gemini", VaultProvider.GEMINI),
+        GROQ("Groq", VaultProvider.GROQ),
+        OPENROUTER("OpenRouter", VaultProvider.OPENROUTER);
+
+        companion object {
+            fun fromVault(provider: VaultProvider): AiProvider =
+                entries.first { it.vaultProvider == provider }
+        }
     }
 
     data class ProviderConfig(
         val provider: AiProvider,
         val apiKey: String,
-        val model: String
-    )
+        val model: String,
+        val slotIndex: Int = 1,
+        val enabled: Boolean = true,
+        val cooldownUntilMs: Long = 0L,
+        val invalid: Boolean = false,
+        val visionUnsupported: Boolean = false
+    ) {
+        fun toVaultSlot(): ApiKeySlot = ApiKeySlot(
+            provider = provider.vaultProvider,
+            index = slotIndex,
+            apiKey = apiKey,
+            model = model,
+            enabled = enabled,
+            cooldownUntilMs = cooldownUntilMs,
+            invalid = invalid,
+            visionUnsupported = visionUnsupported
+        )
+
+        companion object {
+            fun fromVaultSlot(slot: ApiKeySlot): ProviderConfig = ProviderConfig(
+                provider = AiProvider.fromVault(slot.provider),
+                apiKey = slot.apiKey,
+                model = slot.effectiveModel,
+                slotIndex = slot.index,
+                enabled = slot.enabled,
+                cooldownUntilMs = slot.cooldownUntilMs,
+                invalid = slot.invalid,
+                visionUnsupported = slot.visionUnsupported
+            )
+        }
+    }
 
     private class ProviderPace {
         val callTimestamps = ArrayDeque<Long>()
@@ -57,8 +92,24 @@ internal class GeminiGate(
     @Volatile
     private var activeProvider: AiProvider = AiProvider.GEMINI
 
+    @Volatile
+    private var activeSlotIndex: Int = 1
+
     fun resetSessionProvider(providers: List<ProviderConfig> = emptyList()) {
-        activeProvider = providers.firstOrNull { it.apiKey.isNotBlank() }?.provider ?: AiProvider.GEMINI
+        val now = System.currentTimeMillis()
+        val firstReady = ApiVaultPolicy.orderedCandidates(
+            slots = providers.map { it.toVaultSlot() },
+            nowMs = now,
+            requireVision = false
+        ).firstOrNull()
+        if (firstReady != null) {
+            activeProvider = AiProvider.fromVault(firstReady.provider)
+            activeSlotIndex = firstReady.index
+        } else {
+            val first = providers.firstOrNull { it.apiKey.isNotBlank() }
+            activeProvider = first?.provider ?: AiProvider.GEMINI
+            activeSlotIndex = first?.slotIndex ?: 1
+        }
     }
 
     fun resetTaskCounters() {
@@ -70,7 +121,30 @@ internal class GeminiGate(
 
     fun imagesSentCount(): Int = totalImagesSent.get()
 
-    fun activeProviderLabel(): String = activeProvider.displayName
+    /** Safe UI label such as "Gemini 2" or "Groq 1". Never contains an API key. */
+    fun activeProviderLabel(): String = "${activeProvider.displayName} $activeSlotIndex"
+
+    /** Makes one tiny non-agent request directly against [slot] to check validity without affecting pacing/rotation state. */
+    suspend fun testSlot(slot: ApiKeySlot): GeminiClient.Outcome = withContext(Dispatchers.IO) {
+        val cleanKey = slot.apiKey.trim()
+        if (cleanKey.isEmpty()) {
+            return@withContext GeminiClient.Outcome.Error(GeminiClient.ErrorKind.NO_KEY, "Empty key")
+        }
+        val connHolder = AtomicReference<HttpURLConnection?>(null)
+        val job = coroutineContext[Job]
+        val handle = job?.invokeOnCompletion { cause ->
+            if (cause != null) runCatching { connHolder.get()?.disconnect() }
+        }
+        try {
+            when (slot.provider) {
+                VaultProvider.GEMINI -> geminiClient.testConnection(cleanKey, slot.effectiveModel, connHolder)
+                VaultProvider.GROQ -> groqClient.testConnection(cleanKey, slot.effectiveModel, connHolder)
+                VaultProvider.OPENROUTER -> openRouterClient.testConnection(cleanKey, slot.effectiveModel, connHolder)
+            }
+        } finally {
+            handle?.dispose()
+        }
+    }
 
     suspend fun callTurn(
         providers: List<ProviderConfig>,
@@ -82,16 +156,18 @@ internal class GeminiGate(
         step: Int,
         maxSteps: Int,
         sessionContext: String = "",
+        onSlotStateChanged: ((ApiKeySlot) -> Unit)? = null,
         onStatus: (String) -> Unit
-    ): GeminiClient.Outcome = executeWithFallback(
+    ): GeminiClient.Outcome = executeWithRotation(
         providers = providers,
         hasImage = !screenshotBase64.isNullOrBlank(),
+        onSlotStateChanged = onSlotStateChanged,
         onStatus = onStatus
-    ) { cfg, connHolder, onHttpRequestSent ->
-        when (cfg.provider) {
-            AiProvider.GEMINI -> geminiClient.nextTurn(
-                apiKey = cfg.apiKey,
-                model = cfg.model,
+    ) { slot, connHolder, onHttpRequestSent ->
+        when (slot.provider) {
+            VaultProvider.GEMINI -> geminiClient.nextTurn(
+                apiKey = slot.apiKey,
+                model = slot.effectiveModel,
                 command = command,
                 screenshotBase64 = screenshotBase64,
                 treeSummary = treeSummary,
@@ -103,9 +179,9 @@ internal class GeminiGate(
                 connectionHolder = connHolder,
                 onHttpRequestSent = onHttpRequestSent
             )
-            AiProvider.GROQ -> groqClient.nextTurn(
-                apiKey = cfg.apiKey,
-                model = cfg.model,
+            VaultProvider.GROQ -> groqClient.nextTurn(
+                apiKey = slot.apiKey,
+                model = slot.effectiveModel,
                 command = command,
                 screenshotBase64 = screenshotBase64,
                 treeSummary = treeSummary,
@@ -117,9 +193,9 @@ internal class GeminiGate(
                 connectionHolder = connHolder,
                 onHttpRequestSent = onHttpRequestSent
             )
-            AiProvider.OPENROUTER -> openRouterClient.nextTurn(
-                apiKey = cfg.apiKey,
-                model = cfg.model,
+            VaultProvider.OPENROUTER -> openRouterClient.nextTurn(
+                apiKey = slot.apiKey,
+                model = slot.effectiveModel,
                 command = command,
                 screenshotBase64 = screenshotBase64,
                 treeSummary = treeSummary,
@@ -142,16 +218,18 @@ internal class GeminiGate(
         previousActions: List<String>,
         treeSummary: String,
         screenshotBase64: String?,
+        onSlotStateChanged: ((ApiKeySlot) -> Unit)? = null,
         onStatus: (String) -> Unit
-    ): GeminiClient.Outcome = executeWithFallback(
+    ): GeminiClient.Outcome = executeWithRotation(
         providers = providers,
         hasImage = !screenshotBase64.isNullOrBlank(),
+        onSlotStateChanged = onSlotStateChanged,
         onStatus = onStatus
-    ) { cfg, connHolder, onHttpRequestSent ->
-        when (cfg.provider) {
-            AiProvider.GEMINI -> geminiClient.rewriteReport(
-                apiKey = cfg.apiKey,
-                model = cfg.model,
+    ) { slot, connHolder, onHttpRequestSent ->
+        when (slot.provider) {
+            VaultProvider.GEMINI -> geminiClient.rewriteReport(
+                apiKey = slot.apiKey,
+                model = slot.effectiveModel,
                 command = command,
                 draftReport = draftReport,
                 findings = findings,
@@ -161,9 +239,9 @@ internal class GeminiGate(
                 connectionHolder = connHolder,
                 onHttpRequestSent = onHttpRequestSent
             )
-            AiProvider.GROQ -> groqClient.rewriteReport(
-                apiKey = cfg.apiKey,
-                model = cfg.model,
+            VaultProvider.GROQ -> groqClient.rewriteReport(
+                apiKey = slot.apiKey,
+                model = slot.effectiveModel,
                 command = command,
                 draftReport = draftReport,
                 findings = findings,
@@ -173,9 +251,9 @@ internal class GeminiGate(
                 connectionHolder = connHolder,
                 onHttpRequestSent = onHttpRequestSent
             )
-            AiProvider.OPENROUTER -> openRouterClient.rewriteReport(
-                apiKey = cfg.apiKey,
-                model = cfg.model,
+            VaultProvider.OPENROUTER -> openRouterClient.rewriteReport(
+                apiKey = slot.apiKey,
+                model = slot.effectiveModel,
                 command = command,
                 draftReport = draftReport,
                 findings = findings,
@@ -188,155 +266,59 @@ internal class GeminiGate(
         }
     }
 
-    private suspend fun executeWithFallback(
+    private suspend fun executeWithRotation(
         providers: List<ProviderConfig>,
         hasImage: Boolean,
+        onSlotStateChanged: ((ApiKeySlot) -> Unit)?,
         onStatus: (String) -> Unit,
-        request: (ProviderConfig, AtomicReference<HttpURLConnection?>, () -> Unit) -> GeminiClient.Outcome
+        request: (ApiKeySlot, AtomicReference<HttpURLConnection?>, () -> Unit) -> GeminiClient.Outcome
     ): GeminiClient.Outcome = mutex.withLock {
-        val ordered = providers
-            .filter { it.apiKey.isNotBlank() }
-            .sortedBy { it.provider.ordinal }
+        val rotator = ApiVaultRotator(
+            initialSlots = providers.map { it.toVaultSlot() },
+            onSlotUpdated = onSlotStateChanged
+        )
 
-        if (ordered.isEmpty()) {
-            return@withLock GeminiClient.Outcome.Error(
-                GeminiClient.ErrorKind.NO_KEY,
-                "Missing API key."
-            )
-        }
-
-        val startIdx = ordered.indexOfFirst { it.provider.ordinal >= activeProvider.ordinal }
-            .let { if (it >= 0) it else 0 }
-
-        var idx = startIdx
-        var fallbacksUsed = 0
-        while (idx < ordered.size) {
-            val current = ordered[idx]
-            activeProvider = current.provider
-            val hasBackup = idx < ordered.lastIndex
-
-            var attempt = 0
-            while (true) {
-                waitForWindowAndGap(current.provider, onStatus)
-
-                val connHolder = AtomicReference<HttpURLConnection?>(null)
-                val job = coroutineContext[Job]
-                val handle = job?.invokeOnCompletion { cause ->
-                    if (cause != null) {
-                        runCatching { connHolder.get()?.disconnect() }
-                    }
+        rotator.execute(
+            hasImage = hasImage,
+            maxTotalAttempts = AgentConstants.VAULT_MAX_ATTEMPTS_PER_STEP,
+            onStatus = { status ->
+                if (rotator.activeSlotLabel.isNotBlank()) {
+                    onStatus(status)
+                } else {
+                    onStatus(status)
                 }
+            },
+            onLog = { line ->
+                Log.i(AgentConstants.LOG_TAG, line)
+            }
+        ) { slot ->
+            val aiProvider = AiProvider.fromVault(slot.provider)
+            activeProvider = aiProvider
+            activeSlotIndex = slot.index
+            waitForWindowAndGap(aiProvider, slot.label, onStatus)
 
-                val outcome = try {
-                    recordCallStart(current.provider)
-                    withContext(Dispatchers.IO) {
-                        request(current, connHolder) {
-                            totalApiCalls.incrementAndGet()
-                            if (hasImage) totalImagesSent.incrementAndGet()
-                        }
-                    }
-                } finally {
-                    handle?.dispose()
-                }
-
-                if (outcome !is GeminiClient.Outcome.Error) return@withLock outcome
-
-                Log.i(
-                    AgentConstants.LOG_TAG,
-                    "API error provider=${current.provider.displayName} kind=${outcome.kind} http=${outcome.httpCode} attempt=$attempt hasImage=$hasImage fallbacks=$fallbacksUsed"
-                )
-
-                val category = ScreenshotPolicy.categorizeError(outcome.kind)
-                val fallbackAction = ScreenshotPolicy.decideFallback(category, hasImage, fallbacksUsed)
-
-                when (fallbackAction) {
-                    ScreenshotPolicy.FallbackAction.STOP_NO_FALLBACK -> {
-                        return@withLock outcome
-                    }
-                    ScreenshotPolicy.FallbackAction.FALLBACK_ONCE_WITH_IMAGE -> {
-                        if (hasBackup) {
-                            val next = ordered[idx + 1]
-                            activeProvider = next.provider
-                            fallbacksUsed++
-                            Log.i(
-                                AgentConstants.LOG_TAG,
-                                "provider_switch from=${current.provider.displayName} to=${next.provider.displayName} reason=$category fallbacks=$fallbacksUsed"
-                            )
-                            onStatus("${current.provider.displayName} unavailable (${outcome.kind}). Switching to ${next.provider.displayName}…")
-                            idx++
-                            break
-                        }
-                        if (category == ScreenshotPolicy.ErrorCategory.TIMEOUT_OR_SERVER && outcome.isRetryable && fallbacksUsed < 1) {
-                            fallbacksUsed++
-                        } else {
-                            return@withLock outcome
-                        }
-                    }
-                    ScreenshotPolicy.FallbackAction.RETRY_OR_FALLBACK -> {
-                        if (hasBackup) {
-                            val next = ordered[idx + 1]
-                            activeProvider = next.provider
-                            val switchReason = if (category == ScreenshotPolicy.ErrorCategory.INVALID_KEY_OR_MODEL) {
-                                "invalid_key_or_model"
-                            } else {
-                                "quota_or_rate_limit"
-                            }
-                            Log.i(
-                                AgentConstants.LOG_TAG,
-                                "provider_switch from=${current.provider.displayName} to=${next.provider.displayName} reason=$switchReason"
-                            )
-                            val switchMsg = if (category == ScreenshotPolicy.ErrorCategory.INVALID_KEY_OR_MODEL) {
-                                "${current.provider.displayName} unavailable. Switching to ${next.provider.displayName}…"
-                            } else {
-                                "${current.provider.displayName} limit reached. Switching to ${next.provider.displayName}…"
-                            }
-                            onStatus(switchMsg)
-                            idx++
-                            break
-                        }
-                        if (outcome.kind == GeminiClient.ErrorKind.QUOTA_DAILY || !outcome.isRetryable) {
-                            return@withLock outcome
-                        }
-                    }
-                }
-
-                if (!outcome.isRetryable || attempt >= AgentConstants.MAX_API_RETRIES) {
-                    return@withLock outcome
-                }
-
-                attempt++
-                val waitMs = when (outcome.kind) {
-                    GeminiClient.ErrorKind.QUOTA_RATE_LIMIT -> {
-                        val base = outcome.retryAfterMs
-                            ?: AgentConstants.BACKOFF_429_MS.getOrElse(attempt - 1) { 60_000L }
-                        base + AgentConstants.RETRY_MARGIN_MS
-                    }
-                    GeminiClient.ErrorKind.TIMEOUT,
-                    GeminiClient.ErrorKind.TRANSIENT_HTTP -> {
-                        AgentConstants.BACKOFF_TRANSIENT_MS.getOrElse(attempt - 1) { 10_000L }
-                    }
-                    else -> return@withLock outcome
-                }
-
-                val label = when (outcome.kind) {
-                    GeminiClient.ErrorKind.QUOTA_RATE_LIMIT -> "Rate limit (${current.provider.displayName})"
-                    GeminiClient.ErrorKind.TIMEOUT -> "Request timed out (${current.provider.displayName})"
-                    else -> "Server busy ${current.provider.displayName} (${outcome.httpCode})"
-                }
-                Log.i(
-                    AgentConstants.LOG_TAG,
-                    "wait provider=${current.provider.displayName} ms=$waitMs retry=$attempt/${AgentConstants.MAX_API_RETRIES}"
-                )
-                countdownDelay(waitMs) { remainingSec ->
-                    onStatus("$label. Waiting ${remainingSec}s (retry $attempt/${AgentConstants.MAX_API_RETRIES})")
+            val connHolder = AtomicReference<HttpURLConnection?>(null)
+            val job = coroutineContext[Job]
+            val handle = job?.invokeOnCompletion { cause ->
+                if (cause != null) {
+                    runCatching { connHolder.get()?.disconnect() }
                 }
             }
+            try {
+                recordCallStart(aiProvider)
+                withContext(Dispatchers.IO) {
+                    request(slot, connHolder) {
+                        totalApiCalls.incrementAndGet()
+                        if (hasImage) totalImagesSent.incrementAndGet()
+                    }
+                }
+            } finally {
+                handle?.dispose()
+            }
         }
-        @Suppress("UNREACHABLE_CODE")
-        GeminiClient.Outcome.Error(GeminiClient.ErrorKind.HTTP_ERROR, "Unexpected retry exit.")
     }
 
-    private suspend fun waitForWindowAndGap(provider: AiProvider, onStatus: (String) -> Unit) {
+    private suspend fun waitForWindowAndGap(provider: AiProvider, slotLabel: String, onStatus: (String) -> Unit) {
         val pace = pacing.getValue(provider)
         while (true) {
             val now = SystemClock.elapsedRealtime()
@@ -351,11 +333,11 @@ internal class GeminiGate(
             if (needed <= 0L) return
 
             val reason = if (windowWait >= gapWait && windowWait > 0L) {
-                "Rate window (${provider.displayName})"
+                "Rate window ($slotLabel)"
             } else {
-                "Pacing API (${provider.displayName})"
+                "Pacing API ($slotLabel)"
             }
-            Log.i(AgentConstants.LOG_TAG, "wait provider=${provider.displayName} ms=$needed")
+            Log.i(AgentConstants.LOG_TAG, "wait slot=$slotLabel ms=$needed")
             countdownDelay(needed) { remainingSec ->
                 onStatus("$reason. Waiting ${remainingSec}s…")
             }

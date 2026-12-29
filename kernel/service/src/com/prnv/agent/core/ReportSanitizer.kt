@@ -55,15 +55,17 @@ internal object ReportSanitizer {
         return unique.filterIndexed { idx, _ -> idx in keptIndices }
     }
 
-    /** Strips raw coordinates, #indices, bounds, and view IDs from a report line/block. */
-    fun stripTechnicalArtifacts(raw: String): String = raw
-        .replace(boundsRegex, "")
-        .replace(tapCoordRegex, "")
-        .replace(coordsPairRegex, "")
-        .replace(viewIdRegex, "")
-        .replace(indexTokenRegex, "")
-        .replace(multiSpaceRegex, " ")
-        .trim()
+    /** Strips raw coordinates, #indices, bounds, view IDs, and any API key patterns from a report line/block. */
+    fun stripTechnicalArtifacts(raw: String): String = ApiKeyRedactor.redact(
+        raw
+            .replace(boundsRegex, "")
+            .replace(tapCoordRegex, "")
+            .replace(coordsPairRegex, "")
+            .replace(viewIdRegex, "")
+            .replace(indexTokenRegex, "")
+            .replace(multiSpaceRegex, " ")
+            .trim()
+    )
 
     fun sanitizeReport(rawReport: String): String {
         val lines = rawReport.lineSequence().map { line ->
