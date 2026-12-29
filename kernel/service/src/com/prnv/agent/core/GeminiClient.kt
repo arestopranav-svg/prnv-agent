@@ -32,7 +32,8 @@ internal class GeminiClient {
         val waitSeconds: Int = 0,
         val command: String = "",
         val enter: Boolean = false,
-        val question: String = ""
+        val question: String = "",
+        val stepId: String = ""
     ) {
         fun summary(): String = when (type) {
             "tap" -> if (index >= 0) "tap(#$index)${reasonSuffix()}" else "tap($x,$y)${reasonSuffix()}"
@@ -54,7 +55,8 @@ internal class GeminiClient {
         val actions: List<Action>,
         val needsScreenshot: Boolean,
         val findings: List<String>,
-        val report: String
+        val report: String,
+        val subSteps: List<String> = emptyList()
     )
 
     sealed class Outcome {
@@ -499,7 +501,9 @@ internal class GeminiClient {
 
             val needsScreenshot = obj.optBoolean("needs_screenshot", false)
             val findings = parseFindings(obj.opt("findings"))
+            val subSteps = parseSubSteps(obj.opt("sub_steps"))
             val topReport = obj.optString("report", "").trim()
+            val topStepId = obj.optString("step_id", "").trim()
 
             val actionsArray = obj.optJSONArray("actions")
             val actions = mutableListOf<Action>()
@@ -507,7 +511,9 @@ internal class GeminiClient {
                 val limit = minOf(actionsArray.length(), AgentConstants.MAX_BATCH_SIZE)
                 for (i in 0 until limit) {
                     val item = actionsArray.optJSONObject(i) ?: continue
-                    parseSingleAction(item)?.let(actions::add)
+                    parseSingleAction(item)?.let { parsed ->
+                        actions.add(if (parsed.stepId.isBlank() && topStepId.isNotBlank()) parsed.copy(stepId = topStepId) else parsed)
+                    }
                 }
             } else {
                 parseSingleAction(obj)?.let(actions::add)
@@ -522,7 +528,8 @@ internal class GeminiClient {
                     actions = actions,
                     needsScreenshot = needsScreenshot,
                     findings = findings,
-                    report = topReport
+                    report = topReport,
+                    subSteps = subSteps
                 )
             )
         }
@@ -566,8 +573,21 @@ internal class GeminiClient {
                 waitSeconds = clampedWait,
                 command = obj.optString("command", ""),
                 enter = obj.optBoolean("enter", false),
-                question = obj.optString("question", "").trim()
+                question = obj.optString("question", "").trim(),
+                stepId = obj.optString("step_id", "").trim()
             )
+        }
+
+        private fun parseSubSteps(raw: Any?): List<String> {
+            val result = mutableListOf<String>()
+            if (raw is JSONArray) {
+                val limit = minOf(raw.length(), AgentConstants.CHECKLIST_MAX_STEPS)
+                for (i in 0 until limit) {
+                    val item = raw.optString(i).trim()
+                    if (item.isNotEmpty()) result.add(item.take(AgentConstants.CHECKLIST_MAX_TITLE_CHARS))
+                }
+            }
+            return result
         }
 
         private fun parseFindings(raw: Any?): List<String> {
@@ -683,8 +703,9 @@ LANGUAGE GUIDE (user may speak/write English, Hinglish, or romanized Assamese):
 Return ONLY valid JSON, no markdown:
 {
   "actions": [
-    {"action":"tap|swipe|type|terminal_type|send|back|home|open_app|open_url|wait|done|ask|ask_user","index":-1,"x":0,"y":0,"x2":0,"y2":0,"text":"","command":"","enter":false,"question":"","package":"","url":"","wait_seconds":0,"risk":"none|delete|pay|install","reason":""}
+    {"action":"tap|swipe|type|terminal_type|send|back|home|open_app|open_url|wait|done|ask|ask_user","step_id":"step_1","index":-1,"x":0,"y":0,"x2":0,"y2":0,"text":"","command":"","enter":false,"question":"","package":"","url":"","wait_seconds":0,"risk":"none|delete|pay|install","reason":""}
   ],
+  "sub_steps": ["optional short sub-step title"],
   "needs_screenshot": false,
   "findings": ["unique concrete fact seen on this screen"],
   "report": ""
@@ -692,6 +713,7 @@ Return ONLY valid JSON, no markdown:
 (A single-action object {"action":...} is also accepted.)
 
 Rules:
+- CHECKLIST STEP ID: When TASK CHECKLIST is given in SESSION CONTEXT, ALWAYS set "step_id" on every action to an active PENDING or IN_PROGRESS step ID (never a DONE or BLOCKED step ID). You may propose short new steps in "sub_steps" if needed, but never repeat DONE/BLOCKED steps.
 - SESSION CONTEXT: Continue from the current screen when SESSION CONTEXT is given. Do NOT press Home or relaunch an app that is already open unless the user asks.
 - OPEN URL: For any full URL, ALWAYS use {"action":"open_url","url":"EXACT_URL"}. Copy the URL exactly, keeping every ?, =, &, %, and # intact. NEVER tap the address bar and type a URL. Only http and https are allowed.
 - Prefer "index" from the accessibility tree for "tap" whenever a matching node exists; otherwise use 0-1000 relative coordinates (x,y) or (x2,y2).

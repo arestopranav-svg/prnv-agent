@@ -58,6 +58,7 @@ class PrnvForeground : Service() {
         const val EXTRA_START_VOICE = "start_voice"
         const val EXTRA_FROM_WAKE = "from_wake"
         const val EXTRA_ANSWER = "answer"
+        const val EXTRA_RESUME_SESSION = "resume_session"
         private const val CHANNEL_ID = "agent_session"
         private const val NOTIFICATION_ID = 1
 
@@ -69,6 +70,58 @@ class PrnvForeground : Service() {
         private val current = MutableStateFlow<PrnvForeground?>(null)
         val session = current.asStateFlow()
         val active get() = current.value
+
+        private val checklistStateFlow = MutableStateFlow(SessionChecklistUiState())
+        val checklistState = checklistStateFlow.asStateFlow()
+
+        fun loadSavedSessionIntoUi(context: Context): String {
+            val store = SessionStore(context)
+            val (latest, notice) = store.loadLatestAny()
+            if (latest == null) {
+                checklistStateFlow.value = SessionChecklistUiState(notice = notice)
+            } else {
+                checklistStateFlow.value = SessionChecklistUiState(
+                    sessionId = latest.id,
+                    redactedGoal = latest.redactedGoal,
+                    steps = latest.checklist,
+                    currentStepId = latest.currentStepId,
+                    usedSteps = latest.usedSteps,
+                    maxSteps = AgentConstants.MAX_STEPS,
+                    resumable = !latest.finished && latest.checklist.isNotEmpty() && !ChecklistEngine.allDone(latest.checklist),
+                    finished = latest.finished,
+                    needsRedactedValuePrompt = latest.needsRedactedValuePrompt,
+                    notice = notice
+                )
+            }
+            return notice
+        }
+
+        fun discardSavedSession(context: Context, sessionId: String? = null) {
+            val store = SessionStore(context)
+            if (sessionId.isNullOrBlank()) store.clearAll() else store.deleteSession(sessionId)
+            Log.i(AgentConstants.LOG_TAG, "session_discard")
+            loadSavedSessionIntoUi(context)
+        }
+
+        fun hasResumableSession(context: Context): Boolean {
+            val (saved, _) = SessionStore(context).loadLatestResumable()
+            return saved != null && !ChecklistEngine.allDone(saved.checklist)
+        }
+
+        internal fun publishChecklistUi(s: SavedSession, resumable: Boolean, notice: String = "") {
+            checklistStateFlow.value = SessionChecklistUiState(
+                sessionId = s.id,
+                redactedGoal = s.redactedGoal,
+                steps = s.checklist,
+                currentStepId = s.currentStepId,
+                usedSteps = s.usedSteps,
+                maxSteps = AgentConstants.MAX_STEPS,
+                resumable = resumable,
+                finished = s.finished,
+                needsRedactedValuePrompt = s.needsRedactedValuePrompt,
+                notice = notice
+            )
+        }
     }
 
     private val main = Handler(Looper.getMainLooper())
@@ -83,6 +136,7 @@ class PrnvForeground : Service() {
     private lateinit var appCache: AppLauncherCache
     private lateinit var voiceController: VoiceController
     private lateinit var speaker: AgentSpeaker
+    private lateinit var sessionStore: SessionStore
     private var controls: PrnvOverlays? = null
     private var edgeControls: AgentEdgeControls? = null
     private var gesture: PrnvGesture? = null
@@ -155,10 +209,21 @@ class PrnvForeground : Service() {
             return START_NOT_STICKY
         }
         config = AgentConfig(this)
+        sessionStore = SessionStore(this)
         val startVoice = intent?.getBooleanExtra(EXTRA_START_VOICE, false) == true
+        val resumeRequested = intent?.getBooleanExtra(EXTRA_RESUME_SESSION, false) == true
         wakeTriggered = intent?.getBooleanExtra(EXTRA_FROM_WAKE, false) == true
-        val initialCommand = intent?.getStringExtra(EXTRA_COMMAND)?.trim().orEmpty()
-            .ifBlank { if (!startVoice) config.lastCommand.trim() else "" }
+        val (savedToResume, loadNotice) = if (resumeRequested) sessionStore.loadLatestResumable() else (null to "")
+        if (resumeRequested && savedToResume == null) {
+            failEarly(loadNotice.ifBlank { "No saved session to resume." })
+            return START_NOT_STICKY
+        }
+        val initialCommand = if (savedToResume != null) {
+            savedToResume.redactedGoal
+        } else {
+            intent?.getStringExtra(EXTRA_COMMAND)?.trim().orEmpty()
+                .ifBlank { if (!startVoice) config.lastCommand.trim() else "" }
+        }
 
         when {
             !startVoice && initialCommand.isEmpty() -> {
@@ -258,6 +323,8 @@ class PrnvForeground : Service() {
                 timeoutMs = if (wakeTriggered) AgentConstants.WAKE_COMMAND_TIMEOUT_MS
                 else AgentConstants.SESSION_IDLE_TIMEOUT_MS
             )
+        } else if (savedToResume != null) {
+            startCommandTask(initialCommand, continueFromCurrent = true, resumeSession = savedToResume)
         } else {
             startCommandTask(initialCommand, continueFromCurrent = false)
         }
@@ -511,7 +578,11 @@ class PrnvForeground : Service() {
         }
     }
 
-    private fun startCommandTask(command: String, continueFromCurrent: Boolean) {
+    private fun startCommandTask(
+        command: String,
+        continueFromCurrent: Boolean,
+        resumeSession: SavedSession? = null
+    ) {
         if (!ax.isScreenUnlocked()) {
             VoiceStateMachine.stashLockedCommand(command)
             updateStatus(getString(R.string.unlock_phone_prompt), dotColor = 0xffffb74d.toInt())
@@ -523,7 +594,7 @@ class PrnvForeground : Service() {
         if (isVoiceSession) startParallelTaskListener()
 
         taskJob = serviceScope.launch {
-            runLoop(command, buildProviderList(), continueFromCurrent)
+            runLoop(command, buildProviderList(), continueFromCurrent, resumeSession)
             if (!isActive || ending || active !== this@PrnvForeground) return@launch
 
             val nextQueued = VoiceStateMachine.dequeueCommand()
@@ -634,10 +705,12 @@ class PrnvForeground : Service() {
     private suspend fun runLoop(
         command: String,
         providers: List<GeminiGate.ProviderConfig>,
-        continueFromCurrent: Boolean
+        continueFromCurrent: Boolean,
+        resumeSession: SavedSession? = null
     ) {
         gate.resetSessionProvider(providers)
         gate.resetTaskCounters()
+        if (!::sessionStore.isInitialized) sessionStore = SessionStore(this)
         val history = mutableListOf<String>()
         val plainSteps = mutableListOf<String>()
         val findings = mutableListOf<String>()
@@ -661,11 +734,92 @@ class PrnvForeground : Service() {
         var currentCommand = command
         val loopGuard = AgentLoopGuard()
         var pendingLoopDirective = ""
-        var skipGoHome = false
+        var skipGoHome = continueFromCurrent
+
+        val isResumed = resumeSession != null
+        var activeSession: SavedSession = if (resumeSession != null) {
+            val recovered = ChecklistEngine.prepareForResume(resumeSession)
+            blockedTapKeys.addAll(recovered.blockedElements)
+            loopGuard.restoreSnapshot(recovered.loopSnapshot)
+            Log.i(
+                AgentConstants.LOG_TAG,
+                "session_resume id=${recovered.id} usedSteps=${recovered.usedSteps} steps=${recovered.checklist.size}"
+            )
+            recovered
+        } else {
+            val redactedGoal = SessionRedactor.redactGoal(command)
+            val initialSteps = ChecklistEngine.createInitialChecklist(command)
+            SavedSession(
+                id = ChecklistEngine.newSessionId(),
+                redactedGoal = redactedGoal.text,
+                checklist = initialSteps,
+                currentStepId = initialSteps.firstOrNull { it.status == StepStatus.IN_PROGRESS }?.id,
+                usedSteps = 0,
+                needsRedactedValuePrompt = redactedGoal.removedSensitiveOrUrlPath,
+                savedAtMs = System.currentTimeMillis(),
+                finished = false
+            ).also {
+                Log.i(
+                    AgentConstants.LOG_TAG,
+                    "task_start id=${it.id} steps=${it.checklist.size} goal=\"${SessionRedactor.redactText(it.redactedGoal, 48)}\""
+                )
+            }
+        }
+        val completedResults = activeSession.completedResults.toMutableList()
+
+        fun persistSession(
+            screenPkg: String = activeSession.lastScreenPackage,
+            screenSummary: String = activeSession.lastScreenSummary,
+            finished: Boolean = activeSession.finished
+        ) {
+            activeSession = SessionCodec.sanitizeSession(
+                activeSession.copy(
+                    currentStepId = ChecklistEngine.currentActiveStep(activeSession.checklist)?.id,
+                    completedResults = completedResults.toList(),
+                    blockedElements = blockedTapKeys.toList(),
+                    loopSnapshot = loopGuard.exportSnapshot(),
+                    lastScreenPackage = screenPkg,
+                    lastScreenSummary = screenSummary,
+                    savedAtMs = System.currentTimeMillis(),
+                    finished = finished
+                )
+            )
+            sessionStore.saveSession(activeSession)
+            publishChecklistUi(
+                activeSession,
+                resumable = !finished && !ChecklistEngine.allDone(activeSession.checklist)
+            )
+        }
+
+        persistSession()
 
         try {
-            // Local URL fast path: detect http/https URL before calling the model.
-            when (val urlIntent = UrlHelper.detectPreLoopUrl(currentCommand)) {
+            if (isResumed) {
+                val resumeTree = ax.dumpTreeSummary()
+                val fit = ChecklistEngine.checkResumeScreenFit(activeSession, resumeTree.currentPackage)
+                when (fit) {
+                    is ChecklistEngine.ResumeFit.NeedsUserValue -> {
+                        addProblem(problems, fit.message)
+                        completeTaskWithSession(currentCommand, buildLocalReport(fit.message, findings, plainSteps, problems), "Needs input to resume", activeSession, ::persistSession)
+                        return
+                    }
+                    is ChecklistEngine.ResumeFit.ScreenChanged -> {
+                        addProblem(problems, fit.message)
+                        completeTaskWithSession(currentCommand, buildLocalReport(fit.message, findings, plainSteps, problems), "Screen changed since pause", activeSession, ::persistSession)
+                        return
+                    }
+                    ChecklistEngine.ResumeFit.Fit -> {
+                        // Also notify if any step recovered from ATTEMPTING -> UNVERIFIED/BLOCKED.
+                        val unverifiedCount = activeSession.checklist.count { it.unverified }
+                        if (unverifiedCount > 0) {
+                            addProblem(problems, "$unverifiedCount side-effect step(s) were left unverified after restart and will not be repeated. Please check manually.")
+                        }
+                    }
+                }
+            }
+
+            // Local URL fast path: detect http/https URL before calling the model (skip on resume).
+            when (val urlIntent = if (isResumed) null else UrlHelper.detectPreLoopUrl(currentCommand)) {
                 is UrlHelper.PreLoopUrlIntent.OpenAndFinish -> {
                     val safeHost = UrlHelper.safeUrlForLog(urlIntent.url)
                     Log.i(AgentConstants.LOG_TAG, "fast_path=open_url mode=finish target=$safeHost")
@@ -673,13 +827,30 @@ class PrnvForeground : Service() {
                     val launch = openUrl(urlIntent.url)
                     history.add("open_url($safeHost) -> ${launch.resultCode}")
                     if (launch.ok) {
+                        activeSession.checklist.firstOrNull()?.id?.let { firstId ->
+                            activeSession = activeSession.copy(
+                                checklist = ChecklistEngine.applyVerifiedActionResult(
+                                    activeSession.checklist, firstId, "open_url", launch.resultCode, note = "Opened $safeHost"
+                                )
+                            )
+                            completedResults.add("Opened $safeHost")
+                        }
+                        persistSession(screenPkg = AgentConstants.CHROME_PACKAGE, screenSummary = "Opened $safeHost", finished = ChecklistEngine.allDone(activeSession.checklist))
                         addPlainStep(plainSteps, "Opened $safeHost")
                         addFinding(findings, "Opened $safeHost in browser.")
-                        completeTask(currentCommand, buildLocalReport("Opened $safeHost.", findings, plainSteps, problems), "Opened $safeHost")
+                        completeTaskWithSession(currentCommand, buildLocalReport("Opened $safeHost.", findings, plainSteps, problems), "Opened $safeHost", activeSession, ::persistSession)
                     } else {
+                        activeSession.checklist.firstOrNull()?.id?.let { firstId ->
+                            activeSession = activeSession.copy(
+                                checklist = ChecklistEngine.applyVerifiedActionResult(
+                                    activeSession.checklist, firstId, "open_url", launch.resultCode, note = launch.userMessage
+                                )
+                            )
+                        }
+                        persistSession(finished = false)
                         addProblem(problems, launch.userMessage)
                         speakIfAllowed(launch.userMessage)
-                        completeTask(currentCommand, buildLocalReport(launch.userMessage, findings, plainSteps, problems), "Could not open link")
+                        completeTaskWithSession(currentCommand, buildLocalReport(launch.userMessage, findings, plainSteps, problems), "Could not open link", activeSession, ::persistSession)
                     }
                     return
                 }
@@ -692,19 +863,29 @@ class PrnvForeground : Service() {
                         history.add("open_url($safeHost) -> ${launch.resultCode} (failed; do NOT type URL in address bar)")
                         addProblem(problems, launch.userMessage)
                         speakIfAllowed(launch.userMessage)
-                        completeTask(currentCommand, buildLocalReport(launch.userMessage, findings, plainSteps, problems), "Could not open link")
+                        persistSession(finished = false)
+                        completeTaskWithSession(currentCommand, buildLocalReport(launch.userMessage, findings, plainSteps, problems), "Could not open link", activeSession, ::persistSession)
                         return
                     }
                     history.add("Pre-loop opened $safeHost directly (${launch.resultCode}). The URL is already open in the browser; do not reopen it or type it in the address bar.")
                     addPlainStep(plainSteps, "Opened $safeHost")
                     addFinding(findings, "$safeHost is already open in browser.")
+                    completedResults.add("Opened $safeHost")
+                    if (activeSession.checklist.size >= 2) {
+                        activeSession = activeSession.copy(
+                            checklist = ChecklistEngine.applyVerifiedActionResult(
+                                activeSession.checklist, activeSession.checklist[0].id, "open_url", launch.resultCode, note = "Opened $safeHost"
+                            )
+                        )
+                    }
                     skipGoHome = true
+                    persistSession(screenPkg = AgentConstants.CHROME_PACKAGE, screenSummary = "Opened $safeHost")
                 }
                 null -> Unit
             }
 
-            // Local fast path: pure "wait Xs" or "open <app>" commands skip Gemini entirely.
-            when (val fast = if (skipGoHome) null else AppLauncherCache.parseFastCommand(currentCommand)) {
+            // Local fast path: pure "wait Xs" or "open <app>" commands skip Gemini entirely (skip on resume).
+            when (val fast = if (skipGoHome || isResumed) null else AppLauncherCache.parseFastCommand(currentCommand)) {
                 is AppLauncherCache.FastCommand.Wait -> {
                     val sec = fast.seconds
                     Log.i(AgentConstants.LOG_TAG, "fast_path=wait sec=$sec")
@@ -715,7 +896,7 @@ class PrnvForeground : Service() {
                     }
                     addPlainStep(plainSteps, "Waited ${sec}s")
                     VoiceDebugLog.setActionResult("ok:wait(${sec}s)")
-                    completeTask(currentCommand, buildLocalReport("Waited ${sec} seconds.", findings, plainSteps, problems), "Waited ${sec}s")
+                    completeTaskWithSession(currentCommand, buildLocalReport("Waited ${sec} seconds.", findings, plainSteps, problems), "Waited ${sec}s", activeSession, ::persistSession)
                     return
                 }
                 is AppLauncherCache.FastCommand.OpenApp -> {
@@ -730,16 +911,35 @@ class PrnvForeground : Service() {
                     val openResult = openApp(fast.target, g)
                     val entry = appCache.resolve(fast.target)
                     val appName = entry?.label ?: fast.target
+                    val targetPkg = entry?.packageName ?: fast.target.trim()
+                    val fgMatched = ax.currentForegroundPackage().equals(targetPkg, ignoreCase = true)
                     VoiceDebugLog.setActionResult("open_app($appName)->$openResult")
                     VoiceDebugLog.event("open_app_result", "target=\"$appName\" result=$openResult")
                     if (openResult.startsWith("ok")) {
+                        activeSession.checklist.firstOrNull()?.id?.let { firstId ->
+                            activeSession = activeSession.copy(
+                                checklist = ChecklistEngine.applyVerifiedActionResult(
+                                    activeSession.checklist, firstId, "open_app", openResult, appForegroundMatched = fgMatched, note = "Opened $appName"
+                                )
+                            )
+                        }
+                        if (fgMatched) completedResults.add("Opened $appName")
+                        persistSession(screenPkg = targetPkg, screenSummary = "Opened $appName", finished = ChecklistEngine.allDone(activeSession.checklist))
                         addPlainStep(plainSteps, "Opened $appName")
                         addFinding(findings, "$appName is now open.")
-                        completeTask(currentCommand, buildLocalReport("Opened $appName.", findings, plainSteps, problems), "Opened $appName")
+                        completeTaskWithSession(currentCommand, buildLocalReport("Opened $appName.", findings, plainSteps, problems), "Opened $appName", activeSession, ::persistSession)
                     } else {
                         val err = "Could not open $appName ($openResult)."
+                        activeSession.checklist.firstOrNull()?.id?.let { firstId ->
+                            activeSession = activeSession.copy(
+                                checklist = ChecklistEngine.applyVerifiedActionResult(
+                                    activeSession.checklist, firstId, "open_app", openResult, appForegroundMatched = false, note = err
+                                )
+                            )
+                        }
+                        persistSession(finished = false)
                         addProblem(problems, err)
-                        completeTask(currentCommand, buildLocalReport(err, findings, plainSteps, problems), "Could not open $appName")
+                        completeTaskWithSession(currentCommand, buildLocalReport(err, findings, plainSteps, problems), "Could not open $appName", activeSession, ::persistSession)
                     }
                     return
                 }
@@ -757,9 +957,11 @@ class PrnvForeground : Service() {
                 delay(AgentConstants.START_SETTLE_MS)
             }
 
-            for (step in 1..AgentConstants.MAX_STEPS) {
+            val startStep = (activeSession.usedSteps + 1).coerceAtLeast(1)
+            for (step in startStep..AgentConstants.MAX_STEPS) {
                 if (!serviceScope.isActive || active !== this) return
                 screen.set(ax.getSystemService(WindowManager::class.java)!!.maximumWindowMetrics.bounds)
+                activeSession = activeSession.copy(usedSteps = step)
 
                 val tree = ax.dumpTreeSummary()
                 lastTree = tree
@@ -886,7 +1088,9 @@ class PrnvForeground : Service() {
                 val baseSessionContext = if (isVoiceSession || VoiceStateMachine.shouldContinueFromCurrentScreen()) {
                     VoiceStateMachine.formatSessionContext(tree.currentPackage)
                 } else ""
+                val checklistContext = ContextSummaryBuilder.build(activeSession)
                 val sessionContext = buildString {
+                    if (checklistContext.isNotBlank()) appendLine(checklistContext)
                     if (baseSessionContext.isNotBlank()) appendLine(baseSessionContext)
                     if (pendingLoopDirective.isNotBlank()) {
                         append(pendingLoopDirective)
@@ -895,6 +1099,11 @@ class PrnvForeground : Service() {
                     }
                 }.trim()
                 pendingLoopDirective = ""
+                val screenSummary = SessionRedactor.redactText(
+                    tree.nodes.take(4).mapNotNull { it.label().takeIf { l -> l.isNotBlank() }?.take(28) }.joinToString(" | "),
+                    AgentConstants.SESSION_SCREEN_SUMMARY_MAX_CHARS
+                )
+                persistSession(screenPkg = tree.currentPackage, screenSummary = screenSummary)
 
                 val outcome = gate.callTurn(
                     providers = providers,
@@ -936,6 +1145,13 @@ class PrnvForeground : Service() {
                         response.findings.forEach { addFinding(findings, it) }
                         if (response.needsScreenshot) modelRequestedScreenshot = true
 
+                        if (response.subSteps.isNotEmpty()) {
+                            activeSession = activeSession.copy(
+                                checklist = ChecklistEngine.applyModelSubSteps(activeSession.checklist, response.subSteps)
+                            )
+                            persistSession()
+                        }
+
                         val actions = response.actions
                         val expectedPkg = tree.currentPackage
                         val shouldHideOnce = actions.any { it.type in setOf("tap", "swipe", "send") }
@@ -959,7 +1175,13 @@ class PrnvForeground : Service() {
                             plainSteps = plainSteps,
                             problems = problems,
                             hideOnceForBatch = shouldHideOnce,
-                            loopGuard = loopGuard
+                            loopGuard = loopGuard,
+                            getSession = { activeSession },
+                            updateSession = { updated, finished ->
+                                activeSession = updated
+                                persistSession(screenPkg = lastTree.currentPackage, finished = finished)
+                            },
+                            addCompletedResult = { note -> completedResults.add(note) }
                         )
                         if (batchOutcome.updatedCommand != null) {
                             currentCommand = batchOutcome.updatedCommand
@@ -979,6 +1201,9 @@ class PrnvForeground : Service() {
             }
 
             addProblem(problems, getString(R.string.status_max_steps))
+            if (!ChecklistEngine.allDone(activeSession.checklist)) {
+                addProblem(problems, "Remaining: ${ChecklistEngine.remainingSummary(activeSession.checklist)}")
+            }
             val maxStepsReport = maybeEnhanceReport(
                 providers = providers,
                 command = currentCommand,
@@ -990,7 +1215,7 @@ class PrnvForeground : Service() {
                 lastScreenshotTreeHash = lastScreenshotTreeHash,
                 lastScreenshotBytes = lastScreenshotBytes
             )
-            completeTask(currentCommand, maxStepsReport, getString(R.string.status_max_steps))
+            completeTaskWithSession(currentCommand, maxStepsReport, getString(R.string.status_max_steps), activeSession, ::persistSession)
         } catch (_: CancellationException) {
             // Normal stop requested by user or stop word.
         } catch (e: RuntimeException) {
@@ -998,7 +1223,7 @@ class PrnvForeground : Service() {
             val err = "Agent error: ${e.message ?: e.javaClass.simpleName}"
             addProblem(problems, err)
             speakIfAllowed(err)
-            completeTask(currentCommand, buildLocalReport("Stopped due to unexpected error.", findings, plainSteps, problems), "Agent error")
+            completeTaskWithSession(currentCommand, buildLocalReport("Stopped due to unexpected error.", findings, plainSteps, problems), "Agent error", activeSession, ::persistSession)
         }
     }
 
@@ -1030,7 +1255,10 @@ class PrnvForeground : Service() {
         plainSteps: MutableList<String>,
         problems: MutableList<String>,
         hideOnceForBatch: Boolean,
-        loopGuard: AgentLoopGuard
+        loopGuard: AgentLoopGuard,
+        getSession: () -> SavedSession,
+        updateSession: (SavedSession, Boolean) -> Unit,
+        addCompletedResult: (String) -> Unit
     ): BatchOutcome {
         var overlaysHidden = false
         var forceScreenshotNext = false
@@ -1055,11 +1283,16 @@ class PrnvForeground : Service() {
                 if (action.type == "done") {
                     restoreOverlaysIfHidden(overlaysHidden)
                     overlaysHidden = false
+                    val sessionNow = getSession()
+                    val allStepsDone = ChecklistEngine.allDone(sessionNow.checklist)
+                    if (!allStepsDone) {
+                        addProblem(problems, "Model stopped before every checklist step was verified. Remaining: ${ChecklistEngine.remainingSummary(sessionNow.checklist)}")
+                    }
                     val draft = topReport.ifBlank { action.reason }
                     val finalReport = maybeEnhanceReport(
                         providers = providers,
                         command = command,
-                        draft = draft.ifBlank { buildLocalReport("Completed.", findings, plainSteps, problems) },
+                        draft = draft.ifBlank { buildLocalReport(if (allStepsDone) "Completed." else "Stopped with unverified steps remaining.", findings, plainSteps, problems) },
                         findings = findings,
                         plainSteps = plainSteps,
                         lastTree = tree,
@@ -1067,7 +1300,8 @@ class PrnvForeground : Service() {
                         lastScreenshotTreeHash = lastScreenshotTreeHash,
                         lastScreenshotBytes = lastScreenshotBytes
                     )
-                    completeTask(command, ReportSanitizer.sanitizeReport(finalReport), "Task finished")
+                    updateSession(sessionNow, allStepsDone)
+                    completeTask(command, ReportSanitizer.sanitizeReport(finalReport), if (allStepsDone) "Task finished" else "Stopped (incomplete)")
                     return BatchOutcome(true)
                 }
 
@@ -1090,6 +1324,32 @@ class PrnvForeground : Service() {
                     addFinding(findings, "User replied: $answer")
                     return BatchOutcome(false, updatedCommand = "$command\nUser clarification: $answer")
                 }
+
+                // Strict Update 4 step_id validation: reject missing/unknown/DONE/BLOCKED steps before executing.
+                val preCheckSession = getSession()
+                val stepValidation = ChecklistEngine.validateModelStepId(preCheckSession.checklist, action.stepId)
+                if (stepValidation is ChecklistEngine.StepValidation.Rejected) {
+                    val rejectedCount = preCheckSession.rejectedModelActions + 1
+                    val updatedRejected = preCheckSession.copy(rejectedModelActions = rejectedCount)
+                    updateSession(updatedRejected, false)
+                    Log.w(
+                        AgentConstants.LOG_TAG,
+                        "step_rejected reason=${stepValidation.reason} count=$rejectedCount/${AgentConstants.CHECKLIST_MAX_REJECTED_ACTIONS}"
+                    )
+                    history.add("STEP_REJECTED(${stepValidation.reason}) $rejectedCount/${AgentConstants.CHECKLIST_MAX_REJECTED_ACTIONS}")
+                    if (rejectedCount >= AgentConstants.CHECKLIST_MAX_REJECTED_ACTIONS) {
+                        restoreOverlaysIfHidden(overlaysHidden)
+                        overlaysHidden = false
+                        val stopMsg = "Stopped: model returned $rejectedCount invalid or already-done step_id actions (${stepValidation.safeDetail}). Remaining: ${ChecklistEngine.remainingSummary(updatedRejected.checklist)}"
+                        addProblem(problems, stopMsg)
+                        completeTask(command, buildLocalReport(stopMsg, findings, plainSteps, problems), "Stopped (invalid step)")
+                        return BatchOutcome(true)
+                    }
+                    val activeId = ChecklistEngine.currentActiveStep(updatedRejected.checklist)?.id ?: "none"
+                    val directive = "STEP GUARD: ${stepValidation.safeDetail}. Do NOT repeat DONE or BLOCKED steps. Set \"step_id\" to \"$activeId\"."
+                    return BatchOutcome(false, loopDirective = directive, didExecuteAction = executedAny)
+                }
+                val validatedStepId = (stepValidation as ChecklistEngine.StepValidation.Allowed).step.id
 
                 if (action.type == "wait") {
                     when (val loopCheck = loopGuard.checkAndRecord(liveTree.treeHash, action, null, null)) {
@@ -1138,6 +1398,10 @@ class PrnvForeground : Service() {
                     overlaysHidden = false
 
                     if (confirm.hardBlock) {
+                        val blocked = getSession().let { s ->
+                            s.copy(checklist = ChecklistEngine.markStepBlocked(s.checklist, validatedStepId, confirm.title))
+                        }
+                        updateSession(blocked, false)
                         addProblem(problems, confirm.body)
                         speakIfAllowed(confirm.body)
                         history.add("${action.summary()} -> safety_blocked")
@@ -1147,6 +1411,10 @@ class PrnvForeground : Service() {
 
                     val approved = requestVoiceAndTapConfirmation(confirm)
                     if (!approved) {
+                        val declined = getSession().let { s ->
+                            s.copy(checklist = ChecklistEngine.markStepBlocked(s.checklist, validatedStepId, "User declined: ${confirm.title}"))
+                        }
+                        updateSession(declined, false)
                         val declinedMsg = "User declined or timed out: ${confirm.title}"
                         history.add("${action.summary()} -> declined")
                         addPlainStep(plainSteps, "Cancelled: ${confirm.title}")
@@ -1173,7 +1441,20 @@ class PrnvForeground : Service() {
 
                 val liveLabel = describeAction(action, targetNode)
                 updateStatus(liveLabel)
-                Log.i(AgentConstants.LOG_TAG, "step=$step action=${action.type} batch=${idx + 1}/${actions.size}")
+                // Crash safety (Update 4): persist ATTEMPTING BEFORE executing any side-effect or device action.
+                val isSideEffect = ChecklistEngine.isSideEffectAction(
+                    actionType = action.type,
+                    label = targetNode?.label().orEmpty(),
+                    desc = targetNode?.desc.orEmpty(),
+                    viewId = targetNode?.viewId.orEmpty(),
+                    isToggleable = targetNode?.toNodeInfo()?.isToggleable() == true
+                )
+                val attemptingSession = getSession().let { s ->
+                    s.copy(checklist = ChecklistEngine.markAttempting(s.checklist, validatedStepId, isSideEffect))
+                }
+                updateSession(attemptingSession, false)
+                Log.i(AgentConstants.LOG_TAG, "step=$step action=${action.type} batch=${idx + 1}/${actions.size} stepId=$validatedStepId sideEffect=$isSideEffect")
+
                 val actionOutcome = executeSingleAction(
                     step = step,
                     action = action,
@@ -1190,6 +1471,41 @@ class PrnvForeground : Service() {
                 history.add("${action.summary()} -> $result")
                 if (result.startsWith("ok")) addPlainStep(plainSteps, liveLabel)
                 if (action.type == "open_url") forceScreenshotNext = true
+
+                // Wait for swipe tree change before evaluating evidence.
+                val swipeTreeChanged = if (action.type == "swipe" && result == "ok" && idx == actions.lastIndex) {
+                    waitForTreeChange(liveTree.treeHash)
+                } else false
+
+                val appFgMatched = if (action.type == "open_app" && result.startsWith("ok")) {
+                    val targetPkg = appCache.resolve(action.pkg)?.packageName ?: action.pkg.trim()
+                    ax.currentForegroundPackage().equals(targetPkg, ignoreCase = true)
+                } else false
+
+                val postSession = getSession().let { s ->
+                    val nextChecklist = ChecklistEngine.applyVerifiedActionResult(
+                        steps = s.checklist,
+                        stepId = validatedStepId,
+                        actionType = action.type,
+                        resultCode = result,
+                        verifyResult = actionOutcome.verifyResult,
+                        appForegroundMatched = appFgMatched,
+                        swipeTreeChanged = swipeTreeChanged,
+                        note = liveLabel
+                    )
+                    val updatedStep = nextChecklist.firstOrNull { it.id == validatedStepId }
+                    if (updatedStep != null) {
+                        Log.i(
+                            AgentConstants.LOG_TAG,
+                            "step_status ${SessionRedactor.safeLogStep(updatedStep.id, updatedStep.title, updatedStep.status, updatedStep.note)}"
+                        )
+                        if (updatedStep.status == StepStatus.DONE) {
+                            addCompletedResult("${updatedStep.id}: ${updatedStep.title}")
+                        }
+                    }
+                    s.copy(checklist = nextChecklist)
+                }
+                updateSession(postSession, false)
 
                 if (result.startsWith("safety_blocked")) {
                     restoreOverlaysIfHidden(overlaysHidden)
@@ -1242,8 +1558,6 @@ class PrnvForeground : Service() {
 
                 if (idx < actions.lastIndex) {
                     delay(AgentConstants.BATCH_ACTION_SETTLE_MS)
-                } else if (action.type == "swipe") {
-                    waitForTreeChange(liveTree.treeHash)
                 }
             }
         } finally {
@@ -2105,14 +2419,15 @@ class PrnvForeground : Service() {
         }
     }
 
-    private suspend fun waitForTreeChange(previousHash: Int) {
+    private suspend fun waitForTreeChange(previousHash: Int): Boolean {
         var elapsed = 0L
         while (elapsed < AgentConstants.TAP_TREE_POLL_MAX_MS) {
             delay(AgentConstants.TAP_TREE_POLL_INTERVAL_MS)
             elapsed += AgentConstants.TAP_TREE_POLL_INTERVAL_MS
             val nowHash = ax.dumpTreeSummary().treeHash
-            if (nowHash != previousHash) return
+            if (nowHash != previousHash) return true
         }
+        return false
     }
 
     private fun describeAction(action: GeminiClient.Action, targetNode: PrnvWindows.NodeSnapshot?): String {
@@ -2240,6 +2555,18 @@ class PrnvForeground : Service() {
         else plainSteps.takeLast(12).forEach { appendLine("- ${ReportSanitizer.stripTechnicalArtifacts(it)}") }
         append("PROBLEMS: ")
         append(if (problems.isEmpty()) "None" else problems.joinToString("; "))
+    }
+
+    private fun completeTaskWithSession(
+        command: String,
+        fullReport: String,
+        shortPill: String,
+        session: SavedSession,
+        persist: (screenPkg: String, screenSummary: String, finished: Boolean) -> Unit
+    ) {
+        val allDone = ChecklistEngine.allDone(session.checklist)
+        persist(session.lastScreenPackage, session.lastScreenSummary, allDone)
+        completeTask(command, fullReport, shortPill)
     }
 
     private fun completeTask(command: String, fullReport: String, shortPill: String) {

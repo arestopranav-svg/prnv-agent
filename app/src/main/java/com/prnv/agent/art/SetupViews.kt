@@ -40,6 +40,9 @@ import com.prnv.agent.R
 import com.prnv.agent.art.glass.GlassConfig
 import com.prnv.agent.art.glass.GlassDrawables
 import com.prnv.agent.art.glass.GlassPillButton
+import com.prnv.agent.core.ChecklistStep
+import com.prnv.agent.core.SessionChecklistUiState
+import com.prnv.agent.core.StepStatus
 import com.prnv.agent.core.VoiceBarsView
 import com.prnv.agent.core.VoiceStateMachine
 import kotlin.math.roundToInt
@@ -480,13 +483,33 @@ internal class SetupView(
     }
 }
 
-/** Command, API key, model name, Start/Stop controls, and live status line. */
+/**
+ * Update 4 Session screen: clean near-black chat layout with slim top bar, scrollable hero
+ * session area (command bubble, progress text, vertical checklist timeline, inline resume/discard
+ * banner, report), quiet status line above a pinned bottom pill composer, and collapsed Settings.
+ */
 internal class HomeView(
     context: Context,
-    private val onStart: (command: String, apiKey: String, model: String) -> Unit,
+    private val onStart: (
+        command: String,
+        apiKey: String,
+        model: String,
+        groqApiKey: String,
+        groqModel: String,
+        openRouterApiKey: String,
+        openRouterModel: String
+    ) -> Unit,
     private val onStop: () -> Unit,
     private val onMicTap: () -> Unit,
-    private val onSaveConfig: (command: String, apiKey: String, model: String) -> Unit,
+    private val onSaveConfig: (
+        command: String,
+        apiKey: String,
+        model: String,
+        groqApiKey: String,
+        groqModel: String,
+        openRouterApiKey: String,
+        openRouterModel: String
+    ) -> Unit,
     private val onOpenAccessibility: () -> Unit,
     private val onSubmitAnswer: (String) -> Unit,
     private val onWakeToggle: (Boolean) -> Unit,
@@ -497,147 +520,361 @@ internal class HomeView(
     private val onSensitivitySelected: (String) -> Unit,
     private val onPickTtsVoice: () -> Unit,
     private val onTestTts: () -> Unit,
+    private val onResumeSession: () -> Unit,
+    private val onDiscardSession: () -> Unit,
+    private val onClearSession: () -> Unit,
     options: (View) -> Unit
 ) : LinearLayout(context) {
+    private val bgColor = 0xFF0D0D0F.toInt()
+    private val surfaceColor = 0xFF17171A.toInt()
+    private val composerFill = 0xFF1B1B1F.toInt()
+    private val userBubbleColor = 0xFF232327.toInt()
+    private val borderColor = 0xFF2A2A2E.toInt()
+    private val subtleBorder = 0xFF323238.toInt()
+    private val textPrimary = 0xFFF5F5F7.toInt()
+    private val textSecondary = 0xFF9A9AA2.toInt()
+    private val textMuted = 0xFF74747C.toInt()
+    private val accentProgress = 0xFF4DA3FF.toInt()
+    private val doneGreen = 0xFF34C759.toInt()
+    private val warnAmber = 0xFFFF9F0A.toInt()
+    private val errCoral = 0xFFFF6961.toInt()
+
     private var suppressWatchers = false
     private var suppressToggles = false
+    private var settingsExpanded = false
+    private var lastRenderedStepsSignature = ""
+    private var lastActiveGoal = ""
+
+    private fun roundedBox(fill: Int, radiusDp: Float, strokeCol: Int = 0, strokeDp: Float = 1f) =
+        GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = context.dp(radiusDp.toInt()).toFloat()
+            setColor(fill)
+            if (strokeCol != 0) setStroke(context.dp(strokeDp.toInt()).coerceAtLeast(1), strokeCol)
+        }
+
+    private fun circleBox(fill: Int, strokeCol: Int = 0, strokeDp: Float = 1f) =
+        GradientDrawable().apply {
+            shape = GradientDrawable.OVAL
+            setColor(fill)
+            if (strokeCol != 0) setStroke(context.dp(strokeDp.toInt()).coerceAtLeast(1), strokeCol)
+        }
+
+    private fun darkField(hint: String, inputType: Int, lines: Int = 1) = EditText(context).apply {
+        this.hint = hint
+        this.inputType = inputType
+        textSize = 14f
+        typeface = Typeface.SANS_SERIF
+        setTextColor(textPrimary)
+        setHintTextColor(textMuted)
+        setPadding(context.dp(14), context.dp(12), context.dp(14), context.dp(12))
+        minimumHeight = context.dp(48)
+        background = roundedBox(0xFF121215.toInt(), 14f, borderColor)
+        gravity = if (lines > 1) Gravity.TOP or Gravity.START else Gravity.CENTER_VERTICAL
+        setSingleLine(lines == 1)
+        if (lines > 1) {
+            minLines = 2
+            maxLines = lines
+        }
+    }
+
+    private fun darkChipButton(label: String, onTap: () -> Unit): TextView = TextView(context).apply {
+        text = label
+        textSize = 12f
+        typeface = Typeface.create(Typeface.SANS_SERIF, 500, false)
+        setTextColor(textPrimary)
+        gravity = Gravity.CENTER
+        minimumHeight = context.dp(48)
+        setPadding(context.dp(10), context.dp(6), context.dp(10), context.dp(6))
+        background = roundedBox(0xFF202024.toInt(), 20f, borderColor)
+        isClickable = true
+        isFocusable = true
+        setOnClickListener { onTap() }
+    }
+
+    private fun highlightDarkChip(btn: TextView, selected: Boolean) {
+        if (selected) {
+            btn.background = roundedBox(0xFF2B2B32.toInt(), 20f, accentProgress)
+            btn.setTextColor(textPrimary)
+        } else {
+            btn.background = roundedBox(0xFF1A1A1E.toInt(), 20f, borderColor)
+            btn.setTextColor(textSecondary)
+        }
+    }
+
+    private val topStatusSubtitle = TextView(context).apply {
+        text = context.getString(R.string.status_ready_short)
+        textSize = 12f
+        typeface = Typeface.SANS_SERIF
+        setTextColor(textSecondary)
+        maxLines = 1
+        ellipsize = TextUtils.TruncateAt.END
+    }
 
     private val menu = ImageButton(context).apply {
         setImageResource(R.drawable.more)
-        setBackgroundResource(R.drawable.glass_more_background)
+        setColorFilter(textPrimary)
+        background = circleBox(0xFF17171A.toInt(), borderColor)
+        scaleType = ImageView.ScaleType.CENTER_INSIDE
+        val pad = context.dp(12)
+        setPadding(pad, pad, pad, pad)
         contentDescription = context.getString(R.string.more_options)
         filterTouchesWhenObscured = true
         setOnClickListener { options(it) }
     }
 
     private val accessBanner = TextView(context).apply {
-        textSize = 14f
-        setTextColor(GlassConfig.STATUS_ERROR)
+        textSize = 13f
+        typeface = Typeface.SANS_SERIF
+        setTextColor(errCoral)
         gravity = Gravity.CENTER_VERTICAL
         minimumHeight = context.dp(48)
         setPadding(context.dp(14), context.dp(10), context.dp(14), context.dp(10))
-        background = GlassDrawables.card(
-            context = context,
-            cornerRadiusDp = GlassConfig.RADIUS_BANNER_DP,
-            tintColor = GlassConfig.ERROR_TINT,
-            tintAlpha = 0.42f,
-            accentBorderColor = GlassConfig.STATUS_ERROR,
-            drawShadow = false
-        )
+        background = roundedBox(0xFF1E1415.toInt(), 16f, 0xFF5A2A2D.toInt())
         setOnClickListener { onOpenAccessibility() }
         visibility = GONE
     }
 
-    private val commandField = context.glassFieldBox(
-        context.getString(R.string.command_hint),
-        InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES,
-        lines = 4
-    )
-
-    private val apiKeyField = context.glassFieldBox(
-        context.getString(R.string.api_key_hint),
-        InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD,
-        lines = 1
-    )
-
-    private val modelField = context.glassFieldBox(
-        context.getString(R.string.model_hint),
-        InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD,
-        lines = 1
-    )
-
-    private val startButton = GlassPillButton(
-        context = context,
-        label = context.getString(R.string.start_agent),
-        tintColor = GlassConfig.PILL_START_TINT,
-        tintAlpha = GlassConfig.PILL_START_ALPHA
-    ) {
-        onStart(
-            commandField.text.toString(),
-            apiKeyField.text.toString(),
-            modelField.text.toString()
-        )
-    }.apply {
-        contentDescription = context.getString(R.string.start_session_desc)
-    }
-
-    private val micButton = GlassPillButton(
-        context = context,
-        label = context.getString(R.string.mic_button),
-        tintColor = GlassConfig.PILL_MIC_TINT,
-        tintAlpha = GlassConfig.PILL_MIC_ALPHA
-    ) { onMicTap() }.apply {
-        contentDescription = context.getString(R.string.mic_button)
-    }
-
-    private val stopButton = GlassPillButton(
-        context = context,
-        label = context.getString(R.string.stop_agent),
-        tintColor = GlassConfig.PILL_STOP_TINT,
-        tintAlpha = GlassConfig.PILL_STOP_ALPHA
-    ) { onStop() }.apply {
-        contentDescription = context.getString(R.string.stop_session)
-    }
-
-    private val voiceBars = VoiceBarsView(context).apply {
-        setBarColor(GlassConfig.VOICE_BAR_COLOR)
-    }
-
-    private val voiceStateText = TextView(context).apply {
-        textSize = 13f
-        setTextColor(GlassConfig.ACCENT_BLUE)
-        typeface = Typeface.create(Typeface.DEFAULT, 600, false)
-    }
-
-    private val transcriptView = TextView(context).apply {
-        textSize = 14f
-        setTextColor(GlassConfig.TEXT_PRIMARY)
-        setLineSpacing(context.dp(2).toFloat(), 1f)
-    }
-
-    private val queueView = TextView(context).apply {
+    private val noticeBanner = TextView(context).apply {
         textSize = 12f
-        setTextColor(GlassConfig.STATUS_WARNING)
+        typeface = Typeface.SANS_SERIF
+        setTextColor(warnAmber)
+        setPadding(context.dp(14), context.dp(10), context.dp(14), context.dp(10))
+        background = roundedBox(0xFF1C1914.toInt(), 14f, 0xFF4F3E1E.toInt())
         visibility = GONE
     }
 
-    private val voiceCard = LinearLayout(context).apply {
+    private val resumeGoalText = TextView(context).apply {
+        textSize = 13f
+        typeface = Typeface.SANS_SERIF
+        setTextColor(textPrimary)
+        maxLines = 2
+        ellipsize = TextUtils.TruncateAt.END
+    }
+
+    private val resumeMetaText = TextView(context).apply {
+        textSize = 12f
+        typeface = Typeface.SANS_SERIF
+        setTextColor(textSecondary)
+    }
+
+    private val resumeBtn = TextView(context).apply {
+        text = context.getString(R.string.resume_session)
+        textSize = 13f
+        typeface = Typeface.create(Typeface.SANS_SERIF, 600, false)
+        setTextColor(accentProgress)
+        gravity = Gravity.CENTER
+        minimumHeight = context.dp(48)
+        minimumWidth = context.dp(72)
+        setPadding(context.dp(12), context.dp(4), context.dp(12), context.dp(4))
+        isClickable = true
+        isFocusable = true
+        contentDescription = context.getString(R.string.resume_session)
+        setOnClickListener { onResumeSession() }
+    }
+
+    private val discardBtn = TextView(context).apply {
+        text = context.getString(R.string.discard_session)
+        textSize = 13f
+        typeface = Typeface.create(Typeface.SANS_SERIF, 500, false)
+        setTextColor(textSecondary)
+        gravity = Gravity.CENTER
+        minimumHeight = context.dp(48)
+        minimumWidth = context.dp(68)
+        setPadding(context.dp(10), context.dp(4), context.dp(10), context.dp(4))
+        isClickable = true
+        isFocusable = true
+        contentDescription = context.getString(R.string.discard_session)
+        setOnClickListener { onDiscardSession() }
+    }
+
+    private val resumeBanner = LinearLayout(context).apply {
         orientation = VERTICAL
-        setPadding(context.dp(15), context.dp(11), context.dp(15), context.dp(11))
-        background = GlassDrawables.card(
-            context = context,
-            cornerRadiusDp = GlassConfig.RADIUS_CARD_DP,
-            tintColor = GlassConfig.VOICE_TINT,
-            tintAlpha = 0.24f
-        )
+        background = roundedBox(surfaceColor, 18f, subtleBorder)
+        setPadding(context.dp(14), context.dp(12), context.dp(10), context.dp(4))
+        addView(resumeGoalText, MATCH_PARENT, WRAP_CONTENT)
+        addView(resumeMetaText, LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(2) })
         addView(
             LinearLayout(context).apply {
                 orientation = HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                addView(voiceStateText, LayoutParams(0, WRAP_CONTENT, 1f))
-                addView(voiceBars, LayoutParams(context.dp(46), context.dp(20)))
+                gravity = Gravity.END or Gravity.CENTER_VERTICAL
+                addView(discardBtn, WRAP_CONTENT, WRAP_CONTENT)
+                addView(resumeBtn, WRAP_CONTENT, WRAP_CONTENT)
+            },
+            LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(2) }
+        )
+        visibility = GONE
+    }
+
+    private val emptyState = LinearLayout(context).apply {
+        orientation = VERTICAL
+        gravity = Gravity.CENTER
+        setPadding(context.dp(20), context.dp(56), context.dp(20), context.dp(32))
+        addView(
+            TextView(context).apply {
+                text = context.getString(R.string.empty_session_title)
+                textSize = 22f
+                typeface = Typeface.create(Typeface.SANS_SERIF, 600, false)
+                setTextColor(textPrimary)
+                gravity = Gravity.CENTER
             },
             MATCH_PARENT,
             WRAP_CONTENT
         )
         addView(
-            transcriptView,
-            LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(6) }
+            TextView(context).apply {
+                text = context.getString(R.string.empty_session_subtitle)
+                textSize = 14f
+                typeface = Typeface.SANS_SERIF
+                setTextColor(textSecondary)
+                gravity = Gravity.CENTER
+                setLineSpacing(context.dp(3).toFloat(), 1f)
+            },
+            LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(8) }
         )
+    }
+
+    private val userBubbleText = TextView(context).apply {
+        textSize = 15f
+        typeface = Typeface.SANS_SERIF
+        setTextColor(textPrimary)
+        setTextIsSelectable(true)
+        setLineSpacing(context.dp(3).toFloat(), 1f)
+        setPadding(context.dp(16), context.dp(11), context.dp(16), context.dp(11))
+        background = roundedBox(userBubbleColor, 24f, borderColor)
+    }
+
+    private val userBubbleContainer = LinearLayout(context).apply {
+        orientation = HORIZONTAL
+        gravity = Gravity.END
+        addView(View(context), LayoutParams(0, 0, 0.14f))
+        addView(userBubbleText, LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
+        visibility = GONE
+    }
+
+    private val agentProgressText = TextView(context).apply {
+        textSize = 14f
+        typeface = Typeface.SANS_SERIF
+        setTextColor(textSecondary)
+        setTextIsSelectable(true)
+        setLineSpacing(context.dp(3).toFloat(), 1f)
+        accessibilityLiveRegion = ACCESSIBILITY_LIVE_REGION_POLITE
+        visibility = GONE
+    }
+
+    private val checklistHeaderTitle = TextView(context).apply {
+        text = context.getString(R.string.checklist_title)
+        textSize = 12f
+        typeface = Typeface.create(Typeface.SANS_SERIF, 600, false)
+        setTextColor(textSecondary)
+    }
+
+    private val clearChecklistBtn = TextView(context).apply {
+        text = context.getString(R.string.clear_session)
+        textSize = 12f
+        typeface = Typeface.create(Typeface.SANS_SERIF, 500, false)
+        setTextColor(textSecondary)
+        gravity = Gravity.CENTER
+        minimumHeight = context.dp(48)
+        minimumWidth = context.dp(48)
+        setPadding(context.dp(8), context.dp(4), context.dp(4), context.dp(4))
+        isClickable = true
+        isFocusable = true
+        contentDescription = context.getString(R.string.clear_session_menu)
+        setOnClickListener { onClearSession() }
+    }
+
+    private val checklistList = LinearLayout(context).apply {
+        orientation = VERTICAL
+    }
+
+    private val checklistSection = LinearLayout(context).apply {
+        orientation = VERTICAL
         addView(
-            queueView,
-            LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(6) }
+            LinearLayout(context).apply {
+                orientation = HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                addView(checklistHeaderTitle, LayoutParams(0, WRAP_CONTENT, 1f))
+                addView(clearChecklistBtn, WRAP_CONTENT, WRAP_CONTENT)
+            },
+            MATCH_PARENT,
+            WRAP_CONTENT
         )
+        addView(checklistList, LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(4) })
+        visibility = GONE
+    }
+
+    private val reportLabel = TextView(context).apply {
+        text = context.getString(R.string.report_label)
+        textSize = 12f
+        typeface = Typeface.create(Typeface.SANS_SERIF, 600, false)
+        setTextColor(textSecondary)
+        visibility = GONE
+    }
+
+    private val reportView = TextView(context).apply {
+        textSize = 14f
+        typeface = Typeface.SANS_SERIF
+        setTextColor(textPrimary)
+        maxLines = Int.MAX_VALUE
+        ellipsize = null
+        setTextIsSelectable(true)
+        setLineSpacing(context.dp(4).toFloat(), 1f)
+        accessibilityLiveRegion = ACCESSIBILITY_LIVE_REGION_POLITE
+        visibility = GONE
+    }
+
+    private val voiceBars = VoiceBarsView(context).apply {
+        setBarColor(accentProgress)
+    }
+
+    private val voiceStateText = TextView(context).apply {
+        textSize = 12f
+        setTextColor(accentProgress)
+        typeface = Typeface.create(Typeface.SANS_SERIF, 600, false)
+    }
+
+    private val transcriptView = TextView(context).apply {
+        textSize = 14f
+        typeface = Typeface.SANS_SERIF
+        setTextColor(textPrimary)
+        setLineSpacing(context.dp(2).toFloat(), 1f)
+    }
+
+    private val queueView = TextView(context).apply {
+        textSize = 12f
+        typeface = Typeface.SANS_SERIF
+        setTextColor(warnAmber)
+        visibility = GONE
+    }
+
+    private val voiceCard = LinearLayout(context).apply {
+        orientation = VERTICAL
+        setPadding(context.dp(14), context.dp(10), context.dp(14), context.dp(10))
+        background = roundedBox(surfaceColor, 16f, borderColor)
+        addView(
+            LinearLayout(context).apply {
+                orientation = HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                addView(voiceStateText, LayoutParams(0, WRAP_CONTENT, 1f))
+                addView(voiceBars, LayoutParams(context.dp(44), context.dp(18)))
+            },
+            MATCH_PARENT,
+            WRAP_CONTENT
+        )
+        addView(transcriptView, LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(4) })
+        addView(queueView, LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(4) })
         visibility = GONE
     }
 
     private val questionText = TextView(context).apply {
         textSize = 14f
-        setTextColor(GlassConfig.TEXT_PRIMARY)
+        typeface = Typeface.SANS_SERIF
+        setTextColor(textPrimary)
         setLineSpacing(context.dp(2).toFloat(), 1f)
     }
 
-    private val answerField = context.glassFieldBox(
+    private val answerField = darkField(
         context.getString(R.string.answer_hint),
         InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES,
         lines = 1
@@ -645,29 +882,15 @@ internal class HomeView(
 
     private val questionCard = LinearLayout(context).apply {
         orientation = VERTICAL
-        setPadding(context.dp(15), context.dp(13), context.dp(15), context.dp(13))
-        background = GlassDrawables.card(
-            context = context,
-            cornerRadiusDp = GlassConfig.RADIUS_CARD_DP,
-            tintColor = GlassConfig.WARNING_TINT,
-            tintAlpha = 0.26f,
-            accentBorderColor = GlassConfig.STATUS_WARNING
-        )
+        setPadding(context.dp(14), context.dp(12), context.dp(14), context.dp(12))
+        background = roundedBox(0xFF191714.toInt(), 18f, 0xFF5A431B.toInt())
         addView(questionText, MATCH_PARENT, WRAP_CONTENT)
-        addView(
-            answerField,
-            LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(8) }
-        )
+        addView(answerField, LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(8) })
         addView(
             LinearLayout(context).apply {
                 orientation = HORIZONTAL
                 addView(
-                    GlassPillButton(
-                        context = context,
-                        label = context.getString(R.string.send_answer),
-                        tintColor = GlassConfig.PILL_START_TINT,
-                        tintAlpha = GlassConfig.PILL_START_ALPHA
-                    ) {
+                    darkChipButton(context.getString(R.string.send_answer)) {
                         val txt = answerField.text.toString().trim()
                         if (txt.isNotEmpty()) {
                             answerField.setText("")
@@ -677,14 +900,7 @@ internal class HomeView(
                     LayoutParams(0, WRAP_CONTENT, 1f).apply { marginEnd = context.dp(8) }
                 )
                 addView(
-                    GlassPillButton(
-                        context = context,
-                        label = context.getString(R.string.mic_button),
-                        tintColor = GlassConfig.PILL_MIC_TINT,
-                        tintAlpha = GlassConfig.PILL_MIC_ALPHA
-                    ) {
-                        onMicTap()
-                    },
+                    darkChipButton(context.getString(R.string.mic_button)) { onMicTap() },
                     LayoutParams(0, WRAP_CONTENT, 1f)
                 )
             },
@@ -693,122 +909,341 @@ internal class HomeView(
         visibility = GONE
     }
 
+    // Preserved controls inside collapsed Settings panel (same handlers, stored keys, defaults, masked API key).
+    private val apiKeyField = darkField(
+        context.getString(R.string.api_key_hint),
+        InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD,
+        lines = 1
+    )
+    private val modelField = darkField(
+        context.getString(R.string.model_hint),
+        InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD,
+        lines = 1
+    )
+    private val groqApiKeyField = darkField(
+        context.getString(R.string.groq_api_key_hint),
+        InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD,
+        lines = 1
+    )
+    private val groqModelField = darkField(
+        AgentConfig.DEFAULT_GROQ_MODEL,
+        InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD,
+        lines = 1
+    )
+    private val openRouterApiKeyField = darkField(
+        context.getString(R.string.openrouter_api_key_hint),
+        InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD,
+        lines = 1
+    )
+    private val openRouterModelField = darkField(
+        AgentConfig.DEFAULT_OPENROUTER_MODEL,
+        InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD,
+        lines = 1
+    )
     private val wakeSwitch = Switch(context).apply {
         text = context.getString(R.string.setting_wake_word)
-        applyGlassSwitch(context)
+        setTextColor(textPrimary)
+        typeface = Typeface.SANS_SERIF
+        minimumHeight = context.dp(48)
         setOnCheckedChangeListener { _, checked -> if (!suppressToggles) onWakeToggle(checked) }
     }
     private val screenOffSwitch = Switch(context).apply {
         text = context.getString(R.string.setting_screen_off)
-        applyGlassSwitch(context)
+        setTextColor(textPrimary)
+        typeface = Typeface.SANS_SERIF
+        minimumHeight = context.dp(48)
         setOnCheckedChangeListener { _, checked -> if (!suppressToggles) onScreenOffToggle(checked) }
     }
     private val bootSwitch = Switch(context).apply {
         text = context.getString(R.string.setting_start_on_boot)
-        applyGlassSwitch(context)
+        setTextColor(textPrimary)
+        typeface = Typeface.SANS_SERIF
+        minimumHeight = context.dp(48)
         setOnCheckedChangeListener { _, checked -> if (!suppressToggles) onBootToggle(checked) }
     }
     private val voiceQuestionsSwitch = Switch(context).apply {
         text = context.getString(R.string.setting_voice_questions)
-        applyGlassSwitch(context)
+        setTextColor(textPrimary)
+        typeface = Typeface.SANS_SERIF
+        minimumHeight = context.dp(48)
         setOnCheckedChangeListener { _, checked -> if (!suppressToggles) onVoiceQuestionsToggle(checked) }
     }
     private val wakeStatusLabel = TextView(context).apply {
         textSize = 12f
-        setTextColor(GlassConfig.TEXT_SECONDARY)
-        setLineSpacing(context.dp(2).toFloat(), 1f)
+        typeface = Typeface.SANS_SERIF
+        setTextColor(textSecondary)
     }
-    private val langEnBtn = chipButton("English IN") { onLanguageSelected(AgentConfig.DEFAULT_LANG) }
-    private val langHiBtn = chipButton("Hindi") { onLanguageSelected(AgentConfig.LANG_HINDI) }
-    private val langAsBtn = chipButton("Assamese") { onLanguageSelected(AgentConfig.LANG_ASSAMESE) }
-    private val sensLowBtn = chipButton("Low") { onSensitivitySelected(AgentConfig.SENSITIVITY_LOW) }
-    private val sensMedBtn = chipButton("Medium") { onSensitivitySelected(AgentConfig.SENSITIVITY_MEDIUM) }
-    private val sensHighBtn = chipButton("High") { onSensitivitySelected(AgentConfig.SENSITIVITY_HIGH) }
+    private val langEnBtn = darkChipButton("English IN") { onLanguageSelected(AgentConfig.DEFAULT_LANG) }
+    private val langHiBtn = darkChipButton("Hindi") { onLanguageSelected(AgentConfig.LANG_HINDI) }
+    private val langAsBtn = darkChipButton("Assamese") { onLanguageSelected(AgentConfig.LANG_ASSAMESE) }
+    private val sensLowBtn = darkChipButton("Low") { onSensitivitySelected(AgentConfig.SENSITIVITY_LOW) }
+    private val sensMedBtn = darkChipButton("Medium") { onSensitivitySelected(AgentConfig.SENSITIVITY_MEDIUM) }
+    private val sensHighBtn = darkChipButton("High") { onSensitivitySelected(AgentConfig.SENSITIVITY_HIGH) }
     private val ttsVoiceLabel = TextView(context).apply {
         textSize = 12f
-        setTextColor(GlassConfig.TEXT_SECONDARY)
+        typeface = Typeface.SANS_SERIF
+        setTextColor(textSecondary)
     }
-
-    private fun chipButton(label: String, onTap: () -> Unit): GlassPillButton =
-        GlassPillButton(
-            context = context,
-            label = label,
-            tintColor = Color.WHITE,
-            tintAlpha = GlassConfig.PILL_CHIP_UNSELECTED_ALPHA,
-            cornerRadiusDp = GlassConfig.RADIUS_PILL_DP,
-            onTap = onTap
-        ).apply {
-            textSize = 12f
-            minimumHeight = context.dp(48)
-            setPadding(context.dp(8), context.dp(4), context.dp(8), context.dp(4))
-        }
-
-    private fun highlightChip(btn: GlassPillButton, selected: Boolean) {
-        if (selected) {
-            btn.setGlassTint(GlassConfig.PILL_CHIP_SELECTED_TINT, GlassConfig.PILL_CHIP_SELECTED_ALPHA, GlassConfig.TEXT_PRIMARY)
-        } else {
-            btn.setGlassTint(Color.WHITE, GlassConfig.PILL_CHIP_UNSELECTED_ALPHA, GlassConfig.TEXT_PRIMARY)
-        }
-    }
-
-    private val statusLine = TextView(context).apply {
-        textSize = 14f
-        setTextColor(GlassConfig.TEXT_PRIMARY)
-        maxLines = Int.MAX_VALUE
-        ellipsize = null
-        setTextIsSelectable(true)
-        setLineSpacing(context.dp(2).toFloat(), 1f)
-        accessibilityLiveRegion = ACCESSIBILITY_LIVE_REGION_POLITE
-        setPadding(context.dp(15), context.dp(13), context.dp(15), context.dp(13))
-        background = GlassDrawables.card(
-            context = context,
-            cornerRadiusDp = GlassConfig.RADIUS_FIELD_DP,
-            drawShadow = false
-        )
-    }
-
-    private val reportLabel = sectionLabel(R.string.report_label).apply {
-        visibility = GONE
-    }
-
-    private val reportView = TextView(context).apply {
-        textSize = 14f
-        setTextColor(GlassConfig.TEXT_PRIMARY)
-        maxLines = Int.MAX_VALUE
-        ellipsize = null
-        setTextIsSelectable(true)
-        setLineSpacing(context.dp(3).toFloat(), 1f)
-        accessibilityLiveRegion = ACCESSIBILITY_LIVE_REGION_POLITE
-        setPadding(context.dp(15), context.dp(13), context.dp(15), context.dp(13))
-        background = GlassDrawables.card(
-            context = context,
-            cornerRadiusDp = GlassConfig.RADIUS_CARD_DP,
-            tintColor = GlassConfig.BLOB_BLUE,
-            tintAlpha = 0.14f,
-            accentBorderColor = GlassConfig.ACCENT_BLUE
-        )
-        visibility = GONE
-    }
-
     private val widgetOffer = TextView(context).apply {
         setText(R.string.add_widget)
-        textSize = 14f
-        setTextColor(GlassConfig.ACCENT_BLUE)
+        textSize = 13f
+        typeface = Typeface.SANS_SERIF
+        setTextColor(accentProgress)
         gravity = Gravity.CENTER
         minimumHeight = context.dp(48)
         visibility = GONE
     }
 
+    private val settingsPanel = LinearLayout(context).apply {
+        orientation = VERTICAL
+        setPadding(context.dp(16), context.dp(14), context.dp(16), context.dp(16))
+        background = roundedBox(surfaceColor, 20f, borderColor)
+        addView(
+            LinearLayout(context).apply {
+                orientation = HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                addView(
+                    TextView(context).apply {
+                        text = context.getString(R.string.settings_panel_title)
+                        textSize = 14f
+                        typeface = Typeface.create(Typeface.SANS_SERIF, 600, false)
+                        setTextColor(textPrimary)
+                    },
+                    LayoutParams(0, WRAP_CONTENT, 1f)
+                )
+                addView(
+                    TextView(context).apply {
+                        text = context.getString(R.string.settings_done)
+                        textSize = 13f
+                        typeface = Typeface.create(Typeface.SANS_SERIF, 600, false)
+                        setTextColor(accentProgress)
+                        gravity = Gravity.CENTER
+                        minimumHeight = context.dp(48)
+                        minimumWidth = context.dp(56)
+                        isClickable = true
+                        isFocusable = true
+                        setOnClickListener { setSettingsExpanded(false) }
+                    },
+                    WRAP_CONTENT,
+                    WRAP_CONTENT
+                )
+            },
+            MATCH_PARENT,
+            WRAP_CONTENT
+        )
+        addView(sectionHeader(R.string.provider_settings_title), LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(8) })
+        addView(sectionHeader(R.string.api_key_label), LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(8) })
+        addView(apiKeyField, LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(6) })
+        addView(sectionHeader(R.string.model_label), LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(10) })
+        addView(modelField, LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(6) })
+        addView(sectionHeader(R.string.groq_api_key_label), LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(12) })
+        addView(groqApiKeyField, LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(6) })
+        addView(sectionHeader(R.string.groq_model_label), LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(10) })
+        addView(groqModelField, LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(6) })
+        addView(sectionHeader(R.string.openrouter_api_key_label), LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(12) })
+        addView(openRouterApiKeyField, LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(6) })
+        addView(sectionHeader(R.string.openrouter_model_label), LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(10) })
+        addView(openRouterModelField, LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(6) })
+        addView(
+            TextView(context).apply {
+                text = context.getString(R.string.sharing_notice)
+                textSize = 12f
+                typeface = Typeface.SANS_SERIF
+                setTextColor(textSecondary)
+                setLineSpacing(context.dp(2).toFloat(), 1f)
+            },
+            LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(8) }
+        )
+        addView(
+            View(context).apply { setBackgroundColor(borderColor) },
+            LayoutParams(MATCH_PARENT, context.dp(1).coerceAtLeast(1)).apply { topMargin = context.dp(14); bottomMargin = context.dp(10) }
+        )
+        addView(sectionHeader(R.string.voice_settings_title), MATCH_PARENT, WRAP_CONTENT)
+        addView(wakeSwitch, MATCH_PARENT, WRAP_CONTENT)
+        addView(screenOffSwitch, MATCH_PARENT, WRAP_CONTENT)
+        addView(bootSwitch, MATCH_PARENT, WRAP_CONTENT)
+        addView(voiceQuestionsSwitch, MATCH_PARENT, WRAP_CONTENT)
+        addView(wakeStatusLabel, LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(4) })
+        addView(sectionHeader(R.string.setting_language), LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(10) })
+        addView(
+            LinearLayout(context).apply {
+                orientation = HORIZONTAL
+                addView(langEnBtn, LayoutParams(0, WRAP_CONTENT, 1f).apply { marginEnd = context.dp(6) })
+                addView(langHiBtn, LayoutParams(0, WRAP_CONTENT, 1f).apply { marginEnd = context.dp(6) })
+                addView(langAsBtn, LayoutParams(0, WRAP_CONTENT, 1f))
+            },
+            LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(6) }
+        )
+        addView(sectionHeader(R.string.setting_sensitivity), LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(10) })
+        addView(
+            LinearLayout(context).apply {
+                orientation = HORIZONTAL
+                addView(sensLowBtn, LayoutParams(0, WRAP_CONTENT, 1f).apply { marginEnd = context.dp(6) })
+                addView(sensMedBtn, LayoutParams(0, WRAP_CONTENT, 1f).apply { marginEnd = context.dp(6) })
+                addView(sensHighBtn, LayoutParams(0, WRAP_CONTENT, 1f))
+            },
+            LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(6) }
+        )
+        addView(ttsVoiceLabel, LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(10) })
+        addView(
+            LinearLayout(context).apply {
+                orientation = HORIZONTAL
+                addView(
+                    darkChipButton(context.getString(R.string.setting_tts_voice)) { onPickTtsVoice() },
+                    LayoutParams(0, WRAP_CONTENT, 1f).apply { marginEnd = context.dp(6) }
+                )
+                addView(
+                    darkChipButton(context.getString(R.string.test_voice)) { onTestTts() },
+                    LayoutParams(0, WRAP_CONTENT, 1f)
+                )
+            },
+            LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(6) }
+        )
+        addView(
+            darkChipButton(context.getString(R.string.clear_session_menu)) { onClearSession() },
+            LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(10) }
+        )
+        addView(
+            TextView(context).apply {
+                text = context.getString(R.string.battery_tip)
+                textSize = 11f
+                typeface = Typeface.SANS_SERIF
+                setTextColor(textSecondary)
+                setLineSpacing(context.dp(2).toFloat(), 1f)
+            },
+            LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(10) }
+        )
+        addView(widgetOffer, LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(6) })
+        visibility = GONE
+    }
+
+    // Bottom composer widgets.
+    private val statusLine = TextView(context).apply {
+        textSize = 12f
+        typeface = Typeface.SANS_SERIF
+        setTextColor(textMuted)
+        maxLines = 2
+        ellipsize = TextUtils.TruncateAt.END
+        gravity = Gravity.CENTER_HORIZONTAL
+        accessibilityLiveRegion = ACCESSIBILITY_LIVE_REGION_POLITE
+    }
+
+    private val commandField = EditText(context).apply {
+        hint = context.getString(R.string.composer_hint)
+        inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
+        textSize = 15f
+        typeface = Typeface.SANS_SERIF
+        setTextColor(textPrimary)
+        setHintTextColor(textMuted)
+        background = null
+        minLines = 1
+        maxLines = 4
+        minimumHeight = context.dp(48)
+        setPadding(context.dp(12), context.dp(10), context.dp(6), context.dp(10))
+        gravity = Gravity.CENTER_VERTICAL or Gravity.START
+    }
+
+    private val micButtonInner = TextView(context).apply {
+        text = "Mic"
+        textSize = 11f
+        typeface = Typeface.create(Typeface.SANS_SERIF, 600, false)
+        setTextColor(textPrimary)
+        gravity = Gravity.CENTER
+        background = circleBox(0xFF28282E.toInt(), subtleBorder)
+    }
+
+    private val micButton = FrameLayout(context).apply {
+        minimumWidth = context.dp(48)
+        minimumHeight = context.dp(48)
+        isClickable = true
+        isFocusable = true
+        contentDescription = context.getString(R.string.mic_button)
+        addView(micButtonInner, FrameLayout.LayoutParams(context.dp(36), context.dp(36), Gravity.CENTER))
+        setOnClickListener { onMicTap() }
+    }
+
+    private val startButtonInner = TextView(context).apply {
+        text = "↑"
+        textSize = 18f
+        typeface = Typeface.create(Typeface.SANS_SERIF, 700, false)
+        setTextColor(bgColor)
+        gravity = Gravity.CENTER
+        background = circleBox(textPrimary)
+    }
+
+    private val startButton = FrameLayout(context).apply {
+        minimumWidth = context.dp(48)
+        minimumHeight = context.dp(48)
+        isClickable = true
+        isFocusable = true
+        contentDescription = context.getString(R.string.start_session_desc)
+        addView(startButtonInner, FrameLayout.LayoutParams(context.dp(36), context.dp(36), Gravity.CENTER))
+        setOnClickListener {
+            onStart(
+                commandField.text.toString(),
+                apiKeyField.text.toString(),
+                modelField.text.toString(),
+                groqApiKeyField.text.toString(),
+                groqModelField.text.toString(),
+                openRouterApiKeyField.text.toString(),
+                openRouterModelField.text.toString()
+            )
+        }
+    }
+
+    private val stopButtonInner = TextView(context).apply {
+        text = "■"
+        textSize = 13f
+        setTextColor(errCoral)
+        gravity = Gravity.CENTER
+        background = circleBox(0xFF2A1617.toInt(), errCoral)
+    }
+
+    private val stopButton = FrameLayout(context).apply {
+        minimumWidth = context.dp(48)
+        minimumHeight = context.dp(48)
+        isClickable = true
+        isFocusable = true
+        contentDescription = context.getString(R.string.stop_session)
+        addView(stopButtonInner, FrameLayout.LayoutParams(context.dp(36), context.dp(36), Gravity.CENTER))
+        setOnClickListener { onStop() }
+        visibility = GONE
+    }
+
+    private val sessionScroll = ScrollView(context).apply {
+        isVerticalScrollBarEnabled = false
+        isFillViewport = true
+    }
+
+    private val sessionContent = LinearLayout(context).apply {
+        orientation = VERTICAL
+        setPadding(context.dp(16), context.dp(8), context.dp(16), context.dp(16))
+        addView(accessBanner, LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = context.dp(10) })
+        addView(noticeBanner, LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = context.dp(10) })
+        addView(resumeBanner, LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = context.dp(14) })
+        addView(settingsPanel, LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = context.dp(14) })
+        addView(voiceCard, LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = context.dp(12) })
+        addView(questionCard, LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = context.dp(12) })
+        addView(emptyState, MATCH_PARENT, WRAP_CONTENT)
+        addView(userBubbleContainer, LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = context.dp(14) })
+        addView(agentProgressText, LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = context.dp(12) })
+        addView(checklistSection, LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = context.dp(16) })
+        addView(reportLabel, LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = context.dp(4) })
+        addView(reportView, LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = context.dp(12) })
+    }
+
     init {
         orientation = VERTICAL
-        setPagePadding(top = context.dp(12))
+        setBackgroundColor(bgColor)
 
-        val header = LinearLayout(context).apply {
+        // Slim top bar.
+        val topBar = LinearLayout(context).apply {
             orientation = HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
+            setPadding(context.dp(16), context.dp(8), context.dp(12), context.dp(8))
             addView(
                 context.still(),
-                LayoutParams(context.dp(36), context.dp(36)).apply { marginEnd = context.dp(10) }
+                LayoutParams(context.dp(28), context.dp(28)).apply { marginEnd = context.dp(10) }
             )
             addView(
                 LinearLayout(context).apply {
@@ -816,222 +1251,48 @@ internal class HomeView(
                     addView(
                         TextView(context).apply {
                             text = context.getString(R.string.app_name)
-                            textSize = 20f
-                            setTextColor(GlassConfig.TEXT_PRIMARY)
-                            typeface = Typeface.create(Typeface.DEFAULT, 700, false)
+                            textSize = 16f
+                            setTextColor(textPrimary)
+                            typeface = Typeface.create(Typeface.SANS_SERIF, 600, false)
                             isAccessibilityHeading = true
                         },
                         WRAP_CONTENT,
                         WRAP_CONTENT
                     )
-                    addView(
-                        TextView(context).apply {
-                            text = context.getString(R.string.voice_greeting)
-                            textSize = 13f
-                            setTextColor(GlassConfig.TEXT_SECONDARY)
-                        },
-                        WRAP_CONTENT,
-                        WRAP_CONTENT
-                    )
+                    addView(topStatusSubtitle, WRAP_CONTENT, WRAP_CONTENT)
                 },
                 LayoutParams(0, WRAP_CONTENT, 1f)
             )
             addView(menu, LayoutParams(context.dp(48), context.dp(48)))
         }
-        addView(header, MATCH_PARENT, WRAP_CONTENT)
+        addView(topBar, MATCH_PARENT, WRAP_CONTENT)
+        addView(View(context).apply { setBackgroundColor(0xFF1C1C20.toInt()) }, MATCH_PARENT, context.dp(1).coerceAtLeast(1))
 
-        addView(
-            accessBanner,
-            LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(16) }
-        )
+        // Hero scrollable session area.
+        sessionScroll.addView(sessionContent, MATCH_PARENT, WRAP_CONTENT)
+        addView(sessionScroll, LayoutParams(MATCH_PARENT, 0, 1f))
 
-        addView(
-            sectionLabel(R.string.command_label),
-            LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(18) }
-        )
-        addView(
-            commandField,
-            LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(6) }
-        )
-
-        // API key and model name side by side.
-        val configRow = LinearLayout(context).apply {
+        // Pinned bottom composer area.
+        val composerPill = LinearLayout(context).apply {
             orientation = HORIZONTAL
-            addView(
-                LinearLayout(context).apply {
-                    orientation = VERTICAL
-                    addView(sectionLabel(R.string.api_key_label), MATCH_PARENT, WRAP_CONTENT)
-                    addView(
-                        apiKeyField,
-                        LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(6) }
-                    )
-                },
-                LayoutParams(0, WRAP_CONTENT, 1.35f).apply { marginEnd = context.dp(10) }
-            )
-            addView(
-                LinearLayout(context).apply {
-                    orientation = VERTICAL
-                    addView(sectionLabel(R.string.model_label), MATCH_PARENT, WRAP_CONTENT)
-                    addView(
-                        modelField,
-                        LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(6) }
-                    )
-                },
-                LayoutParams(0, WRAP_CONTENT, 1f)
-            )
+            gravity = Gravity.BOTTOM
+            setPadding(context.dp(8), context.dp(4), context.dp(4), context.dp(4))
+            background = roundedBox(composerFill, 26f, subtleBorder)
+            addView(commandField, LayoutParams(0, WRAP_CONTENT, 1f))
+            addView(micButton, LayoutParams(context.dp(48), context.dp(48)))
+            addView(startButton, LayoutParams(context.dp(48), context.dp(48)))
+            addView(stopButton, LayoutParams(context.dp(48), context.dp(48)))
         }
-        addView(
-            configRow,
-            LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(14) }
-        )
-
-        addView(
-            TextView(context).apply {
-                text = context.getString(R.string.sharing_notice)
-                textSize = 12f
-                setTextColor(GlassConfig.TEXT_SECONDARY)
-                setLineSpacing(context.dp(2).toFloat(), 1f)
-            },
-            LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(10) }
-        )
-
-        val buttonsRow = LinearLayout(context).apply {
-            orientation = HORIZONTAL
-            addView(
-                startButton,
-                LayoutParams(0, WRAP_CONTENT, 1.1f).apply { marginEnd = context.dp(8) }
-            )
-            addView(
-                micButton,
-                LayoutParams(0, WRAP_CONTENT, 0.9f).apply { marginEnd = context.dp(8) }
-            )
-            addView(
-                stopButton,
-                LayoutParams(0, WRAP_CONTENT, 0.9f)
-            )
-        }
-        addView(
-            buttonsRow,
-            LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(18) }
-        )
-
-        addView(
-            voiceCard,
-            LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(12) }
-        )
-
-        addView(
-            questionCard,
-            LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(12) }
-        )
-
-        addView(
-            statusLine,
-            LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(16) }
-        )
-
-        addView(
-            reportLabel,
-            LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(14) }
-        )
-
-        addView(
-            reportView,
-            LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(6) }
-        )
-
-        val settingsCard = LinearLayout(context).apply {
+        val composerDock = LinearLayout(context).apply {
             orientation = VERTICAL
-            setPadding(context.dp(15), context.dp(13), context.dp(15), context.dp(13))
-            background = GlassDrawables.card(
-                context = context,
-                cornerRadiusDp = GlassConfig.RADIUS_CARD_DP
-            )
-            addView(sectionLabel(R.string.voice_settings_title), MATCH_PARENT, WRAP_CONTENT)
-            addView(wakeSwitch, MATCH_PARENT, WRAP_CONTENT)
-            addView(screenOffSwitch, MATCH_PARENT, WRAP_CONTENT)
-            addView(bootSwitch, MATCH_PARENT, WRAP_CONTENT)
-            addView(voiceQuestionsSwitch, MATCH_PARENT, WRAP_CONTENT)
+            setPadding(context.dp(12), context.dp(4), context.dp(12), context.dp(10))
             addView(
-                wakeStatusLabel,
-                LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(4) }
+                statusLine,
+                LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = context.dp(6) }
             )
-            addView(
-                sectionLabel(R.string.setting_language),
-                LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(10) }
-            )
-            addView(
-                LinearLayout(context).apply {
-                    orientation = HORIZONTAL
-                    addView(langEnBtn, LayoutParams(0, WRAP_CONTENT, 1f).apply { marginEnd = context.dp(6) })
-                    addView(langHiBtn, LayoutParams(0, WRAP_CONTENT, 1f).apply { marginEnd = context.dp(6) })
-                    addView(langAsBtn, LayoutParams(0, WRAP_CONTENT, 1f))
-                },
-                LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(6) }
-            )
-            addView(
-                sectionLabel(R.string.setting_sensitivity),
-                LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(10) }
-            )
-            addView(
-                LinearLayout(context).apply {
-                    orientation = HORIZONTAL
-                    addView(sensLowBtn, LayoutParams(0, WRAP_CONTENT, 1f).apply { marginEnd = context.dp(6) })
-                    addView(sensMedBtn, LayoutParams(0, WRAP_CONTENT, 1f).apply { marginEnd = context.dp(6) })
-                    addView(sensHighBtn, LayoutParams(0, WRAP_CONTENT, 1f))
-                },
-                LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(6) }
-            )
-            addView(
-                ttsVoiceLabel,
-                LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(10) }
-            )
-            addView(
-                LinearLayout(context).apply {
-                    orientation = HORIZONTAL
-                    addView(
-                        chipButton(context.getString(R.string.setting_tts_voice)) { onPickTtsVoice() },
-                        LayoutParams(0, WRAP_CONTENT, 1f).apply { marginEnd = context.dp(6) }
-                    )
-                    addView(
-                        chipButton(context.getString(R.string.test_voice)) { onTestTts() },
-                        LayoutParams(0, WRAP_CONTENT, 1f)
-                    )
-                },
-                LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(6) }
-            )
-            addView(
-                TextView(context).apply {
-                    text = context.getString(R.string.battery_tip)
-                    textSize = 11f
-                    setTextColor(GlassConfig.TEXT_SECONDARY)
-                    setLineSpacing(context.dp(2).toFloat(), 1f)
-                },
-                LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(10) }
-            )
+            addView(composerPill, MATCH_PARENT, WRAP_CONTENT)
         }
-        addView(
-            settingsCard,
-            LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(16) }
-        )
-
-        addView(
-            widgetOffer,
-            LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(8) }
-        )
-
-        addView(
-            View(context),
-            LayoutParams(MATCH_PARENT, 0, 1f)
-        )
-
-        addView(
-            context.label(context.getString(R.string.home_credit), size = 13, color = GlassConfig.TEXT_SECONDARY).apply {
-                setPadding(0, context.dp(12), 0, 0)
-            },
-            MATCH_PARENT,
-            WRAP_CONTENT
-        )
+        addView(composerDock, MATCH_PARENT, WRAP_CONTENT)
 
         val watcher = object : TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
@@ -1041,7 +1302,11 @@ internal class HomeView(
                     onSaveConfig(
                         commandField.text.toString(),
                         apiKeyField.text.toString(),
-                        modelField.text.toString()
+                        modelField.text.toString(),
+                        groqApiKeyField.text.toString(),
+                        groqModelField.text.toString(),
+                        openRouterApiKeyField.text.toString(),
+                        openRouterModelField.text.toString()
                     )
                 }
             }
@@ -1049,21 +1314,49 @@ internal class HomeView(
         commandField.addTextChangedListener(watcher)
         apiKeyField.addTextChangedListener(watcher)
         modelField.addTextChangedListener(watcher)
+        groqApiKeyField.addTextChangedListener(watcher)
+        groqModelField.addTextChangedListener(watcher)
+        openRouterApiKeyField.addTextChangedListener(watcher)
+        openRouterModelField.addTextChangedListener(watcher)
     }
 
-    private fun sectionLabel(resId: Int) = TextView(context).apply {
+    private fun sectionHeader(resId: Int) = TextView(context).apply {
         text = context.getString(resId)
-        textSize = 13f
-        setTextColor(GlassConfig.TEXT_SECONDARY)
-        typeface = Typeface.create(Typeface.DEFAULT, 600, false)
+        textSize = 12f
+        setTextColor(textSecondary)
+        typeface = Typeface.create(Typeface.SANS_SERIF, 600, false)
     }
 
-    fun setInitialValues(command: String, apiKey: String, model: String) {
+    fun isSettingsExpanded(): Boolean = settingsExpanded
+
+    fun setSettingsExpanded(expanded: Boolean) {
+        settingsExpanded = expanded
+        settingsPanel.visibility = if (expanded) VISIBLE else GONE
+        if (expanded) sessionScroll.post { sessionScroll.smoothScrollTo(0, 0) }
+    }
+
+    fun setInitialValues(
+        command: String,
+        apiKey: String,
+        model: String,
+        groqApiKey: String,
+        groqModel: String,
+        openRouterApiKey: String,
+        openRouterModel: String
+    ) {
         suppressWatchers = true
         commandField.setText(command)
         apiKeyField.setText(apiKey)
         modelField.setText(model)
+        groqApiKeyField.setText(groqApiKey)
+        groqModelField.setText(groqModel)
+        openRouterApiKeyField.setText(openRouterApiKey)
+        openRouterModelField.setText(openRouterModel)
         suppressWatchers = false
+    }
+
+    fun clearCommandAfterStart() {
+        lastActiveGoal = commandField.text.toString().trim()
     }
 
     fun show(
@@ -1073,19 +1366,29 @@ internal class HomeView(
         message: String,
         finalReport: String = "",
         voiceSnap: VoiceStateMachine.UiSnapshot = VoiceStateMachine.UiSnapshot(),
+        checklistState: SessionChecklistUiState = SessionChecklistUiState(),
         config: AgentConfig? = null,
         addWidget: (() -> Unit)? = null
     ) {
         val busy = live || pending
+        startButton.visibility = if (busy) GONE else VISIBLE
         startButton.isEnabled = !busy
-        startButton.alpha = if (busy) 0.45f else 1f
+        stopButton.visibility = if (busy) VISIBLE else GONE
         stopButton.isEnabled = busy
-        stopButton.alpha = if (busy) 1f else 0.45f
         micButton.isEnabled = true
-        micButton.alpha = 1f
         commandField.isEnabled = !busy
         apiKeyField.isEnabled = !busy
         modelField.isEnabled = !busy
+        groqApiKeyField.isEnabled = !busy
+        groqModelField.isEnabled = !busy
+        openRouterApiKeyField.isEnabled = !busy
+        openRouterModelField.isEnabled = !busy
+
+        topStatusSubtitle.text = when {
+            busy -> context.getString(R.string.status_running_short)
+            checklistState.resumable -> context.getString(R.string.status_paused_short)
+            else -> context.getString(R.string.status_ready_short)
+        }
 
         if (!controlsEnabled) {
             accessBanner.text = "${context.getString(R.string.error_access_off)} Tap to enable."
@@ -1094,6 +1397,30 @@ internal class HomeView(
             accessBanner.visibility = GONE
         }
 
+        if (checklistState.notice.isNotBlank()) {
+            noticeBanner.text = checklistState.notice
+            noticeBanner.visibility = VISIBLE
+        } else {
+            noticeBanner.visibility = GONE
+        }
+
+        // Slim inline resume banner (never auto-resumes, never blocks).
+        if (!busy && checklistState.resumable && checklistState.steps.isNotEmpty()) {
+            val doneCount = checklistState.steps.count { it.status == StepStatus.DONE }
+            resumeGoalText.text = checklistState.redactedGoal.ifBlank { "Saved task" }
+            val meta = buildString {
+                append("Paused at step ${checklistState.usedSteps}/${checklistState.maxSteps} · $doneCount/${checklistState.steps.size} done")
+                if (checklistState.needsRedactedValuePrompt) {
+                    append("\n${context.getString(R.string.resume_redacted_warning)}")
+                }
+            }
+            resumeMetaText.text = meta
+            resumeBanner.visibility = VISIBLE
+        } else {
+            resumeBanner.visibility = GONE
+        }
+
+        // Voice card (only when active/transcript/queued).
         val showVoiceCard = voiceSnap.state != VoiceStateMachine.State.IDLE ||
             voiceSnap.liveTranscript.isNotBlank() ||
             voiceSnap.queue.isNotEmpty()
@@ -1127,7 +1454,52 @@ internal class HomeView(
             questionCard.visibility = GONE
         }
 
-        statusLine.text = message.ifBlank { context.getString(R.string.status_idle) }
+        // Hero session content: user bubble, progress text, checklist timeline, report.
+        val bubbleGoal = checklistState.redactedGoal.ifBlank {
+            if (busy || finalReport.isNotBlank()) lastActiveGoal else ""
+        }
+        val hasSessionContent = bubbleGoal.isNotBlank() ||
+            checklistState.steps.isNotEmpty() ||
+            finalReport.isNotBlank() ||
+            busy
+
+        emptyState.visibility = if (!hasSessionContent && !settingsExpanded) VISIBLE else GONE
+
+        if (bubbleGoal.isNotBlank()) {
+            userBubbleText.text = bubbleGoal
+            userBubbleContainer.visibility = VISIBLE
+        } else {
+            userBubbleContainer.visibility = GONE
+        }
+
+        val cleanMsg = message.trim()
+        statusLine.text = cleanMsg.ifBlank { context.getString(R.string.status_idle) }
+        if (busy && cleanMsg.isNotBlank()) {
+            agentProgressText.text = cleanMsg
+            agentProgressText.visibility = VISIBLE
+        } else {
+            agentProgressText.visibility = GONE
+        }
+
+        // Render vertical checklist timeline cleanly (rebuild only when contents change).
+        if (checklistState.steps.isNotEmpty()) {
+            val doneCount = checklistState.steps.count { it.status == StepStatus.DONE }
+            checklistHeaderTitle.text = "${context.getString(R.string.checklist_title)} · $doneCount/${checklistState.steps.size} done"
+            clearChecklistBtn.visibility = if (busy) GONE else VISIBLE
+            val sig = checklistState.steps.joinToString("|") {
+                "${it.id}:${it.status.name}:${it.attempts}:${it.title}:${it.note}:${it.unverified}"
+            }
+            if (sig != lastRenderedStepsSignature) {
+                lastRenderedStepsSignature = sig
+                renderChecklistTimeline(checklistState.steps)
+            }
+            checklistSection.visibility = VISIBLE
+        } else {
+            lastRenderedStepsSignature = ""
+            checklistList.removeAllViews()
+            checklistSection.visibility = GONE
+        }
+
         if (finalReport.isNotBlank()) {
             reportLabel.visibility = VISIBLE
             reportView.text = finalReport
@@ -1144,12 +1516,12 @@ internal class HomeView(
             screenOffSwitch.isChecked = config.listenScreenOff
             bootSwitch.isChecked = config.startOnBoot
             voiceQuestionsSwitch.isChecked = config.voiceQuestionsEnabled
-            highlightChip(langEnBtn, config.recognitionLanguage == AgentConfig.DEFAULT_LANG)
-            highlightChip(langHiBtn, config.recognitionLanguage == AgentConfig.LANG_HINDI)
-            highlightChip(langAsBtn, config.recognitionLanguage == AgentConfig.LANG_ASSAMESE)
-            highlightChip(sensLowBtn, config.wakeSensitivity == AgentConfig.SENSITIVITY_LOW)
-            highlightChip(sensMedBtn, config.wakeSensitivity == AgentConfig.SENSITIVITY_MEDIUM)
-            highlightChip(sensHighBtn, config.wakeSensitivity == AgentConfig.SENSITIVITY_HIGH)
+            highlightDarkChip(langEnBtn, config.recognitionLanguage == AgentConfig.DEFAULT_LANG)
+            highlightDarkChip(langHiBtn, config.recognitionLanguage == AgentConfig.LANG_HINDI)
+            highlightDarkChip(langAsBtn, config.recognitionLanguage == AgentConfig.LANG_ASSAMESE)
+            highlightDarkChip(sensLowBtn, config.wakeSensitivity == AgentConfig.SENSITIVITY_LOW)
+            highlightDarkChip(sensMedBtn, config.wakeSensitivity == AgentConfig.SENSITIVITY_MEDIUM)
+            highlightDarkChip(sensHighBtn, config.wakeSensitivity == AgentConfig.SENSITIVITY_HIGH)
             ttsVoiceLabel.text = "TTS voice: ${config.ttsVoiceName.ifBlank { "Auto (English female preferred)" }}"
             wakeStatusLabel.text = if (voiceSnap.wakeStatus.isNotBlank()) {
                 "Wake status: ${voiceSnap.wakeStatus}"
@@ -1165,6 +1537,113 @@ internal class HomeView(
         } else {
             widgetOffer.visibility = GONE
             widgetOffer.setOnClickListener(null)
+        }
+    }
+
+    private fun renderChecklistTimeline(steps: List<ChecklistStep>) {
+        checklistList.removeAllViews()
+        steps.forEachIndexed { idx, step ->
+            val isLast = idx == steps.lastIndex
+            val row = LinearLayout(context).apply {
+                orientation = HORIZONTAL
+                gravity = Gravity.TOP
+            }
+
+            // Left timeline gutter: status dot + vertical connector line.
+            val gutter = LinearLayout(context).apply {
+                orientation = VERTICAL
+                gravity = Gravity.CENTER_HORIZONTAL
+            }
+            val dot = TextView(context).apply {
+                textSize = 11f
+                gravity = Gravity.CENTER
+                typeface = Typeface.create(Typeface.SANS_SERIF, 700, false)
+                when (step.status) {
+                    StepStatus.DONE -> {
+                        text = "✓"
+                        setTextColor(doneGreen)
+                        background = circleBox(0xFF14231A.toInt(), doneGreen)
+                    }
+                    StepStatus.IN_PROGRESS, StepStatus.ATTEMPTING -> {
+                        text = "●"
+                        textSize = 9f
+                        setTextColor(accentProgress)
+                        background = circleBox(0xFF132030.toInt(), accentProgress)
+                    }
+                    StepStatus.FAILED -> {
+                        text = "!"
+                        setTextColor(errCoral)
+                        background = circleBox(0xFF281515.toInt(), errCoral)
+                    }
+                    StepStatus.BLOCKED -> {
+                        text = "!"
+                        setTextColor(warnAmber)
+                        background = circleBox(0xFF261E11.toInt(), warnAmber)
+                    }
+                    StepStatus.PENDING -> {
+                        text = ""
+                        background = circleBox(Color.TRANSPARENT, 0xFF4A4A52.toInt())
+                    }
+                }
+            }
+            gutter.addView(dot, LayoutParams(context.dp(20), context.dp(20)).apply { topMargin = context.dp(2) })
+            if (!isLast) {
+                gutter.addView(
+                    View(context).apply { setBackgroundColor(borderColor) },
+                    LayoutParams(context.dp(1).coerceAtLeast(1), 0, 1f).apply { topMargin = context.dp(4); bottomMargin = context.dp(2) }
+                )
+            }
+            row.addView(gutter, LayoutParams(context.dp(24), MATCH_PARENT).apply { marginEnd = context.dp(10) })
+
+            // Right step content: title + short note directly on background (no heavy card).
+            val body = LinearLayout(context).apply {
+                orientation = VERTICAL
+                setPadding(0, 0, 0, if (isLast) context.dp(4) else context.dp(14))
+                addView(
+                    TextView(context).apply {
+                        text = step.title
+                        textSize = 14f
+                        typeface = Typeface.create(
+                            Typeface.SANS_SERIF,
+                            if (step.status == StepStatus.IN_PROGRESS || step.status == StepStatus.ATTEMPTING) 600 else 400,
+                            false
+                        )
+                        setTextColor(
+                            when (step.status) {
+                                StepStatus.PENDING -> textSecondary
+                                StepStatus.FAILED -> errCoral
+                                StepStatus.BLOCKED -> warnAmber
+                                else -> textPrimary
+                            }
+                        )
+                    },
+                    MATCH_PARENT,
+                    WRAP_CONTENT
+                )
+                val detailText = buildString {
+                    if (step.unverified) append(context.getString(R.string.unverified_step_note))
+                    else if (step.note.isNotBlank()) append(step.note)
+                    if (step.attempts > 1) {
+                        if (isNotEmpty()) append(" · ")
+                        append("${step.attempts} tries")
+                    }
+                }
+                if (detailText.isNotBlank()) {
+                    addView(
+                        TextView(context).apply {
+                            text = detailText
+                            textSize = 12f
+                            typeface = Typeface.SANS_SERIF
+                            setTextColor(if (step.unverified) warnAmber else textMuted)
+                            maxLines = 2
+                            ellipsize = TextUtils.TruncateAt.END
+                        },
+                        LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(2) }
+                    )
+                }
+            }
+            row.addView(body, LayoutParams(0, WRAP_CONTENT, 1f))
+            checklistList.addView(row, MATCH_PARENT, WRAP_CONTENT)
         }
     }
 }

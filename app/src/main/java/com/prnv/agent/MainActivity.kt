@@ -67,53 +67,65 @@ class MainActivity : ComponentActivity() {
     private val reconnectTimeout = Runnable { refresh() }
     private val back = OnBackInvokedCallback { goBack() }
 
+    private lateinit var rootView: FrameLayout
     private lateinit var liquidBackground: LiquidBackgroundView
     private lateinit var container: ScrollView
+    private lateinit var homeHost: FrameLayout
     private lateinit var pages: FrameLayout
-    private val current get() = pages.getChildAt(pages.childCount - 1)
+    private val current get() = if (::page.isInitialized && page == Page.HOME) homeHost.getChildAt(homeHost.childCount - 1) else pages.getChildAt(pages.childCount - 1)
     private lateinit var page: Page
     private var unwrapped = false
     private var accessStep = AccessStep.INTRO
     private var widgetStart = false
     private var offerWidget = false
     private var pendingStart = false
+    private var pendingResume = false
     private var pendingCommand = ""
     private var popup: PopupMenu? = null
     private var dialog: AlertDialog? = null
     private var pendingMicAction: MicAction? = null
     private val uiScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var voiceUiJob: Job? = null
+    private var checklistUiJob: Job? = null
     private val speaker by lazy { AgentSpeaker(this) }
 
     private enum class MicAction { START_VOICE_SESSION, ENABLE_WAKE_WORD }
 
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
-        val root = FrameLayout(this)
+        rootView = FrameLayout(this)
         liquidBackground = LiquidBackgroundView(this).apply {
             visibility = View.GONE
             setActive(false)
         }
+        val applySafeInsets = View.OnApplyWindowInsetsListener { v, insets ->
+            val safe = insets.getInsets(
+                WindowInsets.Type.systemBars() or
+                    WindowInsets.Type.displayCutout() or
+                    WindowInsets.Type.ime()
+            )
+            val pad = ((windowManager.currentWindowMetrics.bounds.width() - safe.left - safe.right - dp(680)) / 2)
+                .coerceAtLeast(0)
+            v.setPadding(safe.left + pad, safe.top, safe.right + pad, safe.bottom)
+            insets
+        }
         container = ScrollView(this).apply {
             isFillViewport = true
             isVerticalScrollBarEnabled = false
-            setOnApplyWindowInsetsListener { v, insets ->
-                val safe = insets.getInsets(
-                    WindowInsets.Type.systemBars() or
-                        WindowInsets.Type.displayCutout() or
-                        WindowInsets.Type.ime()
-                )
-                val pad = ((windowManager.currentWindowMetrics.bounds.width() - safe.left - safe.right - dp(560)) / 2)
-                    .coerceAtLeast(0)
-                v.setPadding(safe.left + pad, safe.top, safe.right + pad, safe.bottom)
-                insets
-            }
+            setOnApplyWindowInsetsListener(applySafeInsets)
+        }
+        homeHost = FrameLayout(this).apply {
+            visibility = View.GONE
+            setOnApplyWindowInsetsListener(applySafeInsets)
         }
         pages = FrameLayout(this)
         container.addView(pages, MATCH_PARENT, MATCH_PARENT)
-        root.addView(liquidBackground, MATCH_PARENT, MATCH_PARENT)
-        root.addView(container, MATCH_PARENT, MATCH_PARENT)
-        setContentView(root)
+        rootView.addView(liquidBackground, MATCH_PARENT, MATCH_PARENT)
+        rootView.addView(container, MATCH_PARENT, MATCH_PARENT)
+        rootView.addView(homeHost, MATCH_PARENT, MATCH_PARENT)
+        setContentView(rootView)
+
+        PrnvForeground.loadSavedSessionIntoUi(this)
 
         unwrapped = state?.getBoolean("unwrapped") == true
         accessStep = state?.getString("accessStep")?.let(AccessStep::valueOf) ?: AccessStep.INTRO
@@ -152,7 +164,10 @@ class MainActivity : ComponentActivity() {
         val intro = (current as? WelcomeView)?.takeIf {
             next == Page.ACCESS && it.width > 0 && ValueAnimator.areAnimatorsEnabled()
         }
-        if (intro == null) pages.removeAllViews()
+        if (intro == null) {
+            pages.removeAllViews()
+            homeHost.removeAllViews()
+        }
         val screen = when (next) {
             Page.WELCOME -> WelcomeView(this, unwrapped) {
                 unwrapped = true
@@ -165,10 +180,14 @@ class MainActivity : ComponentActivity() {
                 onStart = ::startAgent,
                 onStop = ::stopAgent,
                 onMicTap = ::onMicButtonTapped,
-                onSaveConfig = { command, apiKey, model ->
+                onSaveConfig = { command, apiKey, model, groqApiKey, groqModel, openRouterApiKey, openRouterModel ->
                     config.lastCommand = command
                     config.apiKey = apiKey
                     config.model = model
+                    config.groqApiKey = groqApiKey
+                    config.groqModel = groqModel
+                    config.openRouterApiKey = openRouterApiKey
+                    config.openRouterModel = openRouterModel
                 },
                 onOpenAccessibility = {
                     accessStep = AccessStep.INTRO
@@ -202,34 +221,58 @@ class MainActivity : ComponentActivity() {
                 },
                 onPickTtsVoice = ::showTtsVoicePicker,
                 onTestTts = ::testTtsVoice,
+                onResumeSession = ::resumeSavedSession,
+                onDiscardSession = ::discardSavedSession,
+                onClearSession = ::clearSavedSessions,
                 options = ::options
             ).apply {
-                setInitialValues(config.lastCommand, config.apiKey, config.model)
+                setInitialValues(
+                    config.lastCommand,
+                    config.apiKey,
+                    config.model,
+                    config.groqApiKey,
+                    config.groqModel,
+                    config.openRouterApiKey,
+                    config.openRouterModel
+                )
             }
         }
-        if (next == Page.WELCOME) {
+        if (next == Page.HOME) {
             liquidBackground.setActive(false)
             liquidBackground.visibility = View.GONE
-        } else if (intro == null) {
-            liquidBackground.visibility = View.VISIBLE
-            liquidBackground.setActive(true)
+            rootView.setBackgroundColor(0xFF0D0D0F.toInt())
+            container.visibility = View.GONE
+            homeHost.visibility = View.VISIBLE
+            homeHost.addView(screen, MATCH_PARENT, MATCH_PARENT)
+            homeHost.requestApplyInsets()
+        } else {
+            homeHost.visibility = View.GONE
+            container.visibility = View.VISIBLE
+            rootView.setBackgroundColor(GlassConfig.BASE_BG)
+            if (next == Page.WELCOME) {
+                liquidBackground.setActive(false)
+                liquidBackground.visibility = View.GONE
+            } else if (intro == null) {
+                liquidBackground.visibility = View.VISIBLE
+                liquidBackground.setActive(true)
+            }
+            pages.addView(screen, MATCH_PARENT, MATCH_PARENT)
+            if (intro != null) {
+                intro.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+                screen.setBackgroundColor(GlassConfig.BASE_BG)
+                screen.translationX = intro.width.toFloat()
+                screen.animate().translationX(0f).setDuration(300).setInterpolator(DecelerateInterpolator())
+                    .withEndAction {
+                        pages.removeView(intro)
+                        screen.background = null
+                        if (page == Page.ACCESS) {
+                            liquidBackground.visibility = View.VISIBLE
+                            liquidBackground.setActive(true)
+                        }
+                    }.start()
+            }
+            container.scrollTo(0, 0)
         }
-        pages.addView(screen, MATCH_PARENT, MATCH_PARENT)
-        if (intro != null) {
-            intro.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
-            screen.setBackgroundColor(GlassConfig.BASE_BG)
-            screen.translationX = intro.width.toFloat()
-            screen.animate().translationX(0f).setDuration(300).setInterpolator(DecelerateInterpolator())
-                .withEndAction {
-                    pages.removeView(intro)
-                    screen.background = null
-                    if (page != Page.WELCOME) {
-                        liquidBackground.visibility = View.VISIBLE
-                        liquidBackground.setActive(true)
-                    }
-                }.start()
-        }
-        container.scrollTo(0, 0)
         onBackInvokedDispatcher.unregisterOnBackInvokedCallback(back)
         if (next == Page.ACCESS) {
             onBackInvokedDispatcher.registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT, back)
@@ -320,6 +363,7 @@ class MainActivity : ComponentActivity() {
                     message = status,
                     finalReport = finalReport,
                     voiceSnap = VoiceStateMachine.ui.value,
+                    checklistState = PrnvForeground.checklistState.value,
                     config = config,
                     addWidget = if (offerWidget) ::addWidget else null
                 )
@@ -327,25 +371,43 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun startAgent(rawCommand: String, rawApiKey: String, rawModel: String) {
+    private fun startAgent(
+        rawCommand: String,
+        rawApiKey: String,
+        rawModel: String,
+        rawGroqApiKey: String,
+        rawGroqModel: String,
+        rawOpenRouterApiKey: String,
+        rawOpenRouterModel: String
+    ) {
         if (live || pendingStart) return
         val command = rawCommand.trim()
         val apiKey = rawApiKey.trim()
         val model = rawModel.trim().ifEmpty { AgentConfig.DEFAULT_MODEL }
+        val groqApiKey = rawGroqApiKey.trim()
+        val groqModel = rawGroqModel.trim().ifEmpty { AgentConfig.DEFAULT_GROQ_MODEL }
+        val openRouterApiKey = rawOpenRouterApiKey.trim()
+        val openRouterModel = rawOpenRouterModel.trim().ifEmpty { AgentConfig.DEFAULT_OPENROUTER_MODEL }
 
         config.lastCommand = command
         config.apiKey = apiKey
         config.model = model
+        config.groqApiKey = groqApiKey
+        config.groqModel = groqModel
+        config.openRouterApiKey = openRouterApiKey
+        config.openRouterModel = openRouterModel
 
         if (command.isEmpty()) {
             showError(getString(R.string.error_no_command))
             return refresh()
         }
-        if (apiKey.isEmpty()) {
+        if (!config.hasAnyApiKey()) {
+            (current as? HomeView)?.setSettingsExpanded(true)
             showError(getString(R.string.error_no_key))
             return refresh()
         }
         if (model.isEmpty()) {
+            (current as? HomeView)?.setSettingsExpanded(true)
             showError(getString(R.string.error_no_model))
             return refresh()
         }
@@ -357,12 +419,51 @@ class MainActivity : ComponentActivity() {
             return show(Page.ACCESS)
         }
 
+        (current as? HomeView)?.clearCommandAfterStart()
         offerWidget = false
         message = ""
         finalReport = ""
+        pendingResume = false
         pendingCommand = command
         pendingStart = true
         controlsWait.begin(SystemClock.uptimeMillis())
+        refresh()
+    }
+
+    private fun resumeSavedSession() {
+        if (live || pendingStart) return
+        if (!config.hasAnyApiKey()) {
+            (current as? HomeView)?.setSettingsExpanded(true)
+            showError(getString(R.string.error_no_key))
+            return refresh()
+        }
+        if (!controlsEnabled) {
+            showError(getString(R.string.error_access_off))
+            accessStep = AccessStep.INTRO
+            return show(Page.ACCESS)
+        }
+        offerWidget = false
+        message = ""
+        finalReport = ""
+        pendingResume = true
+        pendingCommand = ""
+        pendingStart = true
+        controlsWait.begin(SystemClock.uptimeMillis())
+        refresh()
+    }
+
+    private fun discardSavedSession() {
+        if (live || pendingStart) return
+        val id = PrnvForeground.checklistState.value.sessionId
+        PrnvForeground.discardSavedSession(this, id.ifBlank { null })
+        refresh()
+    }
+
+    private fun clearSavedSessions() {
+        if (live || pendingStart) return
+        PrnvForeground.discardSavedSession(this, null)
+        finalReport = ""
+        message = ""
         refresh()
     }
 
@@ -391,15 +492,19 @@ class MainActivity : ComponentActivity() {
 
     private fun launchForegroundService() {
         if (!pendingStart) return
+        val doResume = pendingResume
         val command = pendingCommand.ifBlank { config.lastCommand.trim() }
         pendingStart = false
+        pendingResume = false
         if (!connected) {
             showError(getString(R.string.controls_timeout))
             return refresh()
         }
         if (live) return refresh()
-        val intent = Intent(this, PrnvForeground::class.java)
-            .putExtra(PrnvForeground.EXTRA_COMMAND, command)
+        val intent = Intent(this, PrnvForeground::class.java).apply {
+            if (doResume) putExtra(PrnvForeground.EXTRA_RESUME_SESSION, true)
+            else putExtra(PrnvForeground.EXTRA_COMMAND, command)
+        }
         startForegroundService(intent)
         refresh()
     }
@@ -588,7 +693,15 @@ class MainActivity : ComponentActivity() {
         pendingStart = false
         show(Page.HOME)
         if (resumeStart && pendingCommand.isNotBlank()) {
-            startAgent(pendingCommand, config.apiKey, config.model)
+            startAgent(
+                pendingCommand,
+                config.apiKey,
+                config.model,
+                config.groqApiKey,
+                config.groqModel,
+                config.openRouterApiKey,
+                config.openRouterModel
+            )
         }
     }
 
@@ -628,26 +741,42 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun options(anchor: View) {
-        if (live || pendingStart || popup != null) return
+        if (popup != null) return
         val options = PopupMenu(this, anchor, Gravity.END, 0, R.style.GlassPopupMenu)
-        options.menu.add(R.string.enable_access_menu).setOnMenuItemClickListener {
-            accessStep = AccessStep.INTRO
-            show(Page.ACCESS)
-            true
-        }
-        options.menu.add(R.string.add_widget).setOnMenuItemClickListener {
-            addWidget()
-            true
-        }
-        options.menu.add(R.string.add_tile).setOnMenuItemClickListener {
-            addTile()
-            true
-        }
-        if (applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE != 0) {
-            options.menu.add(R.string.replay_setup).setOnMenuItemClickListener {
-                unwrapped = false
-                show(Page.WELCOME)
+        val home = current as? HomeView
+        if (home != null) {
+            val label = if (home.isSettingsExpanded()) "Hide settings" else getString(R.string.settings_menu)
+            options.menu.add(label).setOnMenuItemClickListener {
+                home.setSettingsExpanded(!home.isSettingsExpanded())
                 true
+            }
+            if (!live && !pendingStart && PrnvForeground.checklistState.value.steps.isNotEmpty()) {
+                options.menu.add(R.string.clear_session_menu).setOnMenuItemClickListener {
+                    clearSavedSessions()
+                    true
+                }
+            }
+        }
+        if (!live && !pendingStart) {
+            options.menu.add(R.string.enable_access_menu).setOnMenuItemClickListener {
+                accessStep = AccessStep.INTRO
+                show(Page.ACCESS)
+                true
+            }
+            options.menu.add(R.string.add_widget).setOnMenuItemClickListener {
+                addWidget()
+                true
+            }
+            options.menu.add(R.string.add_tile).setOnMenuItemClickListener {
+                addTile()
+                true
+            }
+            if (applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE != 0) {
+                options.menu.add(R.string.replay_setup).setOnMenuItemClickListener {
+                    unwrapped = false
+                    show(Page.WELCOME)
+                    true
+                }
             }
         }
         options.setOnDismissListener { popup = null }
@@ -667,10 +796,15 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         visible.value = this
+        if (!live) PrnvForeground.loadSavedSessionIntoUi(this)
         refresh()
         voiceUiJob?.cancel()
         voiceUiJob = uiScope.launch {
             VoiceStateMachine.ui.collect { refresh() }
+        }
+        checklistUiJob?.cancel()
+        checklistUiJob = uiScope.launch {
+            PrnvForeground.checklistState.collect { refresh() }
         }
         if (intent?.getBooleanExtra(EXTRA_START_WAKE_PROMPT, false) == true) {
             intent.removeExtra(EXTRA_START_WAKE_PROMPT)
@@ -682,8 +816,16 @@ class MainActivity : ComponentActivity() {
             widgetStart = false
             if (page == Page.HOME && !live && !pendingStart) {
                 dialog?.dismiss()
-                if (config.lastCommand.isNotBlank() && config.apiKey.isNotBlank()) {
-                    startAgent(config.lastCommand, config.apiKey, config.model)
+                if (config.lastCommand.isNotBlank() && config.hasAnyApiKey()) {
+                    startAgent(
+                        config.lastCommand,
+                        config.apiKey,
+                        config.model,
+                        config.groqApiKey,
+                        config.groqModel,
+                        config.openRouterApiKey,
+                        config.openRouterModel
+                    )
                 }
             }
         }
@@ -692,6 +834,8 @@ class MainActivity : ComponentActivity() {
     override fun onPause() {
         voiceUiJob?.cancel()
         voiceUiJob = null
+        checklistUiJob?.cancel()
+        checklistUiJob = null
         main.removeCallbacks(reconnectTimeout)
         popup?.dismiss()
         offerWidget = false

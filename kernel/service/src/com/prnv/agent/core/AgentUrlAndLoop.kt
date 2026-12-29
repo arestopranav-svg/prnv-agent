@@ -259,6 +259,44 @@ internal class AgentLoopGuard(
         if (stuckDescriptions.isEmpty()) "repeated action on unchanged screen"
         else stuckDescriptions.distinct().joinToString("; ")
 
+    fun exportSnapshot(): LoopGuardSnapshot = LoopGuardSnapshot(
+        entries = entries.takeLast(AgentConstants.SESSION_MAX_LOOP_ENTRIES).map {
+            LoopEntrySnapshot(
+                treeHash = it.treeHash,
+                signature = it.signature,
+                isTap = it.isTap,
+                nodeKey = it.nodeKey,
+                tapX = it.tapX,
+                tapY = it.tapY,
+                safeDescription = it.safeDescription,
+                count = it.count
+            )
+        },
+        totalBlocks = totalBlocks,
+        stuckDescriptions = stuckDescriptions.distinct().takeLast(10)
+    )
+
+    fun restoreSnapshot(snapshot: LoopGuardSnapshot) {
+        entries.clear()
+        snapshot.entries.takeLast(AgentConstants.SESSION_MAX_LOOP_ENTRIES).forEach { e ->
+            entries.add(
+                RecordedEntry(
+                    treeHash = e.treeHash,
+                    signature = e.signature,
+                    isTap = e.isTap,
+                    nodeKey = e.nodeKey,
+                    tapX = e.tapX,
+                    tapY = e.tapY,
+                    safeDescription = e.safeDescription,
+                    count = e.count.coerceAtLeast(1)
+                )
+            )
+        }
+        totalBlocks = snapshot.totalBlocks.coerceAtLeast(0)
+        stuckDescriptions.clear()
+        stuckDescriptions.addAll(snapshot.stuckDescriptions.distinct().takeLast(10))
+    }
+
     fun checkAndRecord(
         treeHash: Int,
         action: GeminiClient.Action,

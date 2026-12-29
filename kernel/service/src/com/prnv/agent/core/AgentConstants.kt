@@ -106,6 +106,18 @@ internal object AgentConstants {
     const val MAX_HISTORY_ITEMS = 20
     const val SHORT_REPORT_MIN_CHARS = 90
 
+    // Task checklist & session memory limits (Update 4).
+    const val SESSION_SCHEMA_VERSION = 1
+    const val CHECKLIST_MAX_STEPS = 12
+    const val CHECKLIST_MAX_TITLE_CHARS = 72
+    const val CHECKLIST_MAX_NOTE_CHARS = 120
+    const val SESSION_MAX_SAVED = 3
+    const val SESSION_CONTEXT_MAX_CHARS = 1_200
+    const val SESSION_MAX_BLOCKED_KEYS = 40
+    const val SESSION_MAX_LOOP_ENTRIES = 80
+    const val CHECKLIST_MAX_REJECTED_ACTIONS = 3
+    const val SESSION_SCREEN_SUMMARY_MAX_CHARS = 180
+
     // Edge bubble & overlay dimensions.
     const val EDGE_BUBBLE_DP = 38
     const val ANNOUNCEMENT_MS = 2_400L

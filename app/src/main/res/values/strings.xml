@@ -111,4 +111,27 @@
     <string name="terminal_confirm_title">Confirm terminal command?</string>
     <string name="tts_test_phrase">Yes boss, I am Anisha. Ready when you are.</string>
     <string name="tts_unavailable">Text-to-speech is not available on this phone.</string>
+    <string name="settings_menu">Settings</string>
+    <string name="settings_panel_title">Settings (API, Model &amp; Voice)</string>
+    <string name="settings_done">Done</string>
+    <string name="checklist_title">Checklist</string>
+    <string name="clear_session">Clear</string>
+    <string name="clear_session_menu">Clear saved session</string>
+    <string name="resume_session">Resume</string>
+    <string name="discard_session">Discard</string>
+    <string name="composer_hint">Message Anisha…</string>
+    <string name="empty_session_title">What should we do?</string>
+    <string name="empty_session_subtitle">Give a command below. Steps and progress stay saved locally on this phone.</string>
+    <string name="status_ready_short">Ready</string>
+    <string name="status_running_short">Running</string>
+    <string name="status_paused_short">Paused</string>
+    <string name="unverified_step_note">Unverified after restart — please check manually</string>
+    <string name="resume_redacted_warning">Removed private value or URL path — re-enter it to continue.</string>
+    <string name="provider_settings_title">Model &amp; API Key</string>
+    <string name="groq_api_key_label">Groq API key (optional fallback)</string>
+    <string name="groq_api_key_hint">Paste your Groq key (stored privately)</string>
+    <string name="groq_model_label">Groq model</string>
+    <string name="openrouter_api_key_label">OpenRouter API key (optional fallback)</string>
+    <string name="openrouter_api_key_hint">Paste your OpenRouter key (stored privately)</string>
+    <string name="openrouter_model_label">OpenRouter model</string>
 </resources>
