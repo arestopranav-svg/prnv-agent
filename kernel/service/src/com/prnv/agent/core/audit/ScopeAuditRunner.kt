@@ -1,0 +1,442 @@
+package com.prnv.agent.core.audit
+
+import com.prnv.agent.core.ChecklistStep
+import com.prnv.agent.core.SessionChecklistUiState
+import com.prnv.agent.core.StepStatus
+import org.json.JSONArray
+import org.json.JSONObject
+import java.util.UUID
+
+/**
+ * Pure Kotlin orchestrator separating the Scope-Audit Engine from Android UI.
+ * (Ready for future integrations without adding scheduling, background runs, or auto-approval.)
+ */
+class ScopeAuditRunner(
+    private val clock: AuditClock = SystemAuditClock,
+    private val transport: AuditTransport = RealAuditTransport()
+) {
+    data class RunResult(
+        val plan: ExecutionPlan,
+        val report: AuditReport,
+        val resumeState: AuditResumeState?,
+        val checklistState: SessionChecklistUiState
+    )
+
+    fun plan(
+        profile: ProgramProfile,
+        shopifyCredsPresent: Boolean = false
+    ): ExecutionPlan {
+        val classification = ScopeAuditClassifier.classifyAndDecide(profile)
+        return ScopeAuditClassifier.buildExecutionPlan(
+            profile = profile,
+            classification = classification,
+            shopifyCredsPresent = shopifyCredsPresent
+        )
+    }
+
+    /** Converts an execution plan into OLENTU's existing [SessionChecklistUiState] model. */
+    fun toChecklistState(
+        plan: ExecutionPlan,
+        completedModules: Set<String> = emptySet(),
+        activeModule: String? = null,
+        haltedNotice: String = "",
+        resumable: Boolean = false
+    ): SessionChecklistUiState {
+        val steps = plan.entries.mapIndexed { idx, entry ->
+            val status = when {
+                entry.module in completedModules -> StepStatus.DONE
+                entry.module == activeModule -> StepStatus.IN_PROGRESS
+                else -> StepStatus.PENDING
+            }
+            ChecklistStep(
+                id = "step_${idx + 1}",
+                title = "${entry.module} (${entry.target})",
+                status = status,
+                attempts = if (status == StepStatus.DONE) 1 else 0,
+                note = entry.requestTypes.joinToString(", ").ifEmpty { "Manual only" },
+                isSideEffect = entry.risky,
+                isOriginalGoal = true
+            )
+        }
+        return SessionChecklistUiState(
+            sessionId = "audit_${plan.planDigest.take(8)}",
+            redactedGoal = "Scope Audit: ${ScopeAuditRedactor.redact(plan.targetHostname, maxChars = 64)}",
+            steps = steps,
+            currentStepId = steps.firstOrNull { it.status == StepStatus.IN_PROGRESS }?.id,
+            usedSteps = completedModules.size,
+            maxSteps = plan.entries.size.coerceAtLeast(1),
+            resumable = resumable,
+            finished = !resumable && plan.entries.isNotEmpty() && completedModules.size >= plan.entries.size,
+            notice = haltedNotice.ifEmpty { plan.reason }
+        )
+    }
+
+    /**
+     * Executes approved modules only, under one [ScopeGate] and one [ScopeAuditedHttpClient].
+     * On resume:
+     * - Skips modules already in [resumeFrom.completedModules] ONLY if target/plan still matches.
+     * - ALWAYS rechecks scope and asks fresh per-module approval (never auto-resumes or reuses approvals).
+     */
+    fun execute(
+        profile: ProgramProfile,
+        shopifyCreds: ShopifyTestCredentials? = null,
+        resumeFrom: AuditResumeState? = null,
+        approvalPrompt: (ApprovalRequest) -> ApprovalDecision?,
+        onProgress: (SessionChecklistUiState) -> Unit = {},
+        registerNavigationLock: Boolean = true
+    ): RunResult {
+        val extraHosts = if (profile.shopifyModeEnabled && shopifyCreds != null && shopifyCreds.ownTestStoreConfirmed) {
+            buildSet {
+                ShopifyAuditEngine.normalizeStoreDomain(shopifyCreds.storeADomain).takeIf { it.isNotEmpty() }?.let(::add)
+                if (shopifyCreds.hasStoreB()) {
+                    ShopifyAuditEngine.normalizeStoreDomain(shopifyCreds.storeBDomain).takeIf { it.isNotEmpty() }?.let(::add)
+                }
+            }
+        } else emptySet()
+
+        val executionPlan = plan(profile, shopifyCredsPresent = shopifyCreds?.hasStoreACreds() == true)
+        val validationErrors = profile.validationErrors()
+        if (validationErrors.isNotEmpty()) {
+            val report = buildEmptyReport(profile, executionPlan, validationErrors.joinToString(" "))
+            return RunResult(executionPlan, report, null, toChecklistState(executionPlan, haltedNotice = report.haltedReason))
+        }
+
+        val gate = ScopeGate(profile, extraOwnedShopifyHosts = extraHosts)
+        val secrets = shopifyCreds?.secretValues().orEmpty()
+        val httpClient = ScopeAuditedHttpClient(
+            scopeGate = gate,
+            profile = profile,
+            transport = transport,
+            clock = clock,
+            extraSecretsProvider = { secrets }
+        )
+
+        val completed = LinkedHashSet<String>()
+        val findings = mutableListOf<AuditFinding>()
+        var priorRequests = 0
+        if (resumeFrom != null && resumeFrom.planDigest == executionPlan.planDigest) {
+            completed.addAll(resumeFrom.completedModules)
+            findings.addAll(resumeFrom.findings.map { ScopeAuditRedactor.sanitizeFinding(it, secrets) })
+            priorRequests = resumeFrom.requestsUsed.coerceAtLeast(0)
+        }
+
+        // Fresh digest-bound approval gate for THIS run only (never persisted or reused).
+        val approvalGate = PlanApprovalGate(clock)
+        val remainingEntries = executionPlan.entries.filter {
+            it.kind != AuditModuleKind.MANUAL_CHECKLIST_ONLY && it.module !in completed
+        }
+
+        var haltedReason = ""
+        val runId = resumeFrom?.runId?.takeIf { resumeFrom.planDigest == executionPlan.planDigest }
+            ?: "run_${UUID.randomUUID().toString().take(10)}"
+
+        if (registerNavigationLock) {
+            ScopeAuditRuntime.setActiveGate(gate)
+        }
+        try {
+            val webCtx = WebCheckContext(gate, httpClient, clock)
+            for ((idx, entry) in remainingEntries.withIndex()) {
+                // Recheck scope immediately before every module
+                val scopeCheck = gate.checkUrl(profile.targetUrl)
+                if (scopeCheck is ScopeGate.Decision.Blocked) {
+                    haltedReason = "Scope check blocked before ${entry.module}: ${scopeCheck.reason}"
+                    break
+                }
+
+                // Always prompt fresh approval per module; null/cancel = reject.
+                val decision = approvalPrompt(
+                    ApprovalRequest(entry, idx + 1, remainingEntries.size, executionPlan.planDigest)
+                )
+                if (decision != ApprovalDecision.APPROVED) {
+                    haltedReason = "Approval declined for ${entry.module}; remaining modules skipped."
+                    continue
+                }
+                approvalGate.approve(executionPlan, entry)
+                if (!approvalGate.isApproved(executionPlan, entry)) {
+                    haltedReason = "Approval digest mismatch for ${entry.module}."
+                    break
+                }
+
+                onProgress(toChecklistState(executionPlan, completed, activeModule = entry.module, resumable = true))
+
+                when (entry.kind) {
+                    AuditModuleKind.WEB_CHECK -> {
+                        val res = CheckRegistry.run(entry.module, profile.targetUrl, webCtx)
+                        findings.add(
+                            ScopeAuditRedactor.sanitizeFinding(
+                                AuditFinding(
+                                    targetDomain = executionPlan.targetHostname,
+                                    checkName = res.name,
+                                    status = res.status,
+                                    evidence = res.evidence,
+                                    timestampMs = res.timestampMs,
+                                    category = "web"
+                                ),
+                                secrets
+                            )
+                        )
+                        completed.add(entry.module)
+                    }
+                    AuditModuleKind.SHOPIFY_READ_ONLY -> {
+                        val shopifyRes = ShopifyAuditEngine.runReadOnlyAudit(
+                            profile = profile,
+                            creds = shopifyCreds ?: ShopifyTestCredentials(),
+                            httpClient = httpClient,
+                            clock = clock
+                        )
+                        shopifyRes.outcomes.forEach { o ->
+                            findings.add(
+                                ScopeAuditRedactor.sanitizeFinding(
+                                    AuditFinding(
+                                        targetDomain = executionPlan.targetHostname,
+                                        checkName = o.name,
+                                        status = o.status,
+                                        evidence = "${o.method} ${o.endpoint} -> ${o.actualStatus ?: "ERR"} | ${o.note}",
+                                        timestampMs = o.timestampMs,
+                                        category = o.category
+                                    ),
+                                    secrets
+                                )
+                            )
+                        }
+                        if (shopifyRes.customerDataDetected) {
+                            haltedReason = shopifyRes.haltedReason
+                            break
+                        }
+                        if (shopifyRes.haltedReason.isNotBlank()) {
+                            haltedReason = shopifyRes.haltedReason
+                        } else {
+                            completed.add(entry.module)
+                        }
+                    }
+                    AuditModuleKind.MANUAL_CHECKLIST_ONLY -> Unit
+                }
+            }
+        } finally {
+            approvalGate.clear()
+            if (registerNavigationLock) {
+                ScopeAuditRuntime.setActiveGate(null)
+            }
+        }
+
+        val cappedFindings = findings.take(AuditConstants.MAX_FINDINGS_PER_REPORT)
+        val totalActionable = executionPlan.entries.count { it.kind != AuditModuleKind.MANUAL_CHECKLIST_ONLY }
+        val isIncomplete = totalActionable > 0 && completed.size < totalActionable && haltedReason.isNotBlank() &&
+            !haltedReason.contains("customer PII", ignoreCase = true)
+        val totalReqs = priorRequests + httpClient.requestsSentCount()
+
+        val report = AuditReport(
+            reportId = "rep_${UUID.randomUUID().toString().take(10)}",
+            programName = ScopeAuditRedactor.redact(profile.programName, secrets, 80),
+            targetDomain = ScopeAuditRedactor.redact(executionPlan.targetHostname, secrets, 128),
+            targetType = executionPlan.targetType,
+            decision = executionPlan.classification.decision,
+            automationStatus = executionPlan.classification.automation,
+            rewardStatus = executionPlan.classification.reward,
+            createdAtMs = clock.nowMs(),
+            totalRequestsSent = totalReqs,
+            haltedReason = ScopeAuditRedactor.redact(haltedReason, secrets, 240),
+            findings = cappedFindings,
+            omittedTestsNotice = if (executionPlan.targetType == TargetType.SHOPIFY_STORE) {
+                ShopifyAuditEngine.omittedMutatingTests
+            } else emptyList()
+        )
+
+        val resumeState = if (isIncomplete) {
+            AuditResumeState(
+                runId = runId,
+                programName = report.programName,
+                targetUrl = ScopeAuditRedactor.safeUrlForLog(profile.targetUrl),
+                targetDomain = report.targetDomain,
+                planDigest = executionPlan.planDigest,
+                completedModules = completed.toList(),
+                findings = cappedFindings,
+                requestsUsed = totalReqs,
+                updatedAtMs = clock.nowMs(),
+                haltedReason = report.haltedReason
+            )
+        } else null
+
+        val finalChecklist = toChecklistState(
+            executionPlan, completed, activeModule = null, haltedNotice = report.haltedReason, resumable = isIncomplete
+        )
+        onProgress(finalChecklist)
+        return RunResult(executionPlan, report, resumeState, finalChecklist)
+    }
+
+    private fun buildEmptyReport(profile: ProgramProfile, plan: ExecutionPlan, reason: String) = AuditReport(
+        reportId = "rep_${UUID.randomUUID().toString().take(10)}",
+        programName = ScopeAuditRedactor.redact(profile.programName, maxChars = 80),
+        targetDomain = ScopeAuditRedactor.redact(plan.targetHostname, maxChars = 128),
+        targetType = plan.targetType,
+        decision = plan.classification.decision,
+        automationStatus = plan.classification.automation,
+        rewardStatus = plan.classification.reward,
+        createdAtMs = clock.nowMs(),
+        totalRequestsSent = 0,
+        haltedReason = ScopeAuditRedactor.redact(reason, maxChars = 240),
+        findings = emptyList()
+    )
+}
+
+/** Redacted JSON and plain-text serialization for storage and explicit user-initiated export/share. */
+object AuditReportCodec {
+    fun toJson(report: AuditReport, extraSecrets: List<String> = emptyList()): JSONObject {
+        val safeFindings = report.findings.take(AuditConstants.MAX_FINDINGS_PER_REPORT).map {
+            val f = ScopeAuditRedactor.sanitizeFinding(it, extraSecrets)
+            JSONObject()
+                .put("targetDomain", f.targetDomain)
+                .put("checkName", f.checkName)
+                .put("status", f.status.name)
+                .put("evidence", f.evidence)
+                .put("timestampMs", f.timestampMs)
+                .put("category", f.category)
+        }
+        return JSONObject()
+            .put("schemaVersion", report.schemaVersion)
+            .put("reportId", report.reportId)
+            .put("programName", ScopeAuditRedactor.redact(report.programName, extraSecrets, 80))
+            .put("targetDomain", ScopeAuditRedactor.redact(report.targetDomain, extraSecrets, 128))
+            .put("targetType", report.targetType.name)
+            .put("decision", report.decision)
+            .put("automationStatus", report.automationStatus.name)
+            .put("rewardStatus", report.rewardStatus.name)
+            .put("createdAtMs", report.createdAtMs)
+            .put("totalRequestsSent", report.totalRequestsSent)
+            .put("haltedReason", ScopeAuditRedactor.redact(report.haltedReason, extraSecrets, 240))
+            .put("limitationsNotice", report.limitationsNotice)
+            .put("findings", JSONArray(safeFindings))
+            .put("advisoryNotes", JSONArray(report.advisoryNotes.map { ScopeAuditRedactor.redact(it, extraSecrets, 600) }))
+            .put("omittedTestsNotice", JSONArray(report.omittedTestsNotice))
+    }
+
+    fun fromJson(raw: String): AuditReport? = runCatching {
+        val o = JSONObject(raw)
+        val findingsArr = o.optJSONArray("findings") ?: JSONArray()
+        val findings = (0 until minOf(findingsArr.length(), AuditConstants.MAX_FINDINGS_PER_REPORT)).mapNotNull { i ->
+            val f = findingsArr.optJSONObject(i) ?: return@mapNotNull null
+            AuditFinding(
+                targetDomain = f.optString("targetDomain"),
+                checkName = f.optString("checkName"),
+                status = runCatching { CheckStatus.valueOf(f.optString("status")) }.getOrDefault(CheckStatus.INCONCLUSIVE),
+                evidence = f.optString("evidence"),
+                timestampMs = f.optLong("timestampMs", 0L),
+                category = f.optString("category", "web")
+            )
+        }
+        val notesArr = o.optJSONArray("advisoryNotes") ?: JSONArray()
+        val notes = (0 until notesArr.length()).map { notesArr.optString(it) }.filter { it.isNotBlank() }
+        val omitArr = o.optJSONArray("omittedTestsNotice") ?: JSONArray()
+        val omitted = (0 until omitArr.length()).map { omitArr.optString(it) }.filter { it.isNotBlank() }
+        AuditReport(
+            schemaVersion = o.optInt("schemaVersion", AuditConstants.REPORT_SCHEMA_VERSION),
+            reportId = o.optString("reportId"),
+            programName = o.optString("programName"),
+            targetDomain = o.optString("targetDomain"),
+            targetType = runCatching { TargetType.valueOf(o.optString("targetType")) }.getOrDefault(TargetType.UNCLEAR),
+            decision = o.optString("decision"),
+            automationStatus = runCatching { AutomationStatus.valueOf(o.optString("automationStatus")) }.getOrDefault(AutomationStatus.UNKNOWN),
+            rewardStatus = runCatching { RewardStatus.valueOf(o.optString("rewardStatus")) }.getOrDefault(RewardStatus.UNKNOWN),
+            createdAtMs = o.optLong("createdAtMs", 0L),
+            totalRequestsSent = o.optInt("totalRequestsSent", 0),
+            haltedReason = o.optString("haltedReason"),
+            findings = findings,
+            advisoryNotes = notes,
+            omittedTestsNotice = omitted,
+            limitationsNotice = o.optString("limitationsNotice", AuditConstants.CHROME_LIMITATION_NOTICE)
+        )
+    }.getOrNull()
+
+    fun toPlainText(report: AuditReport, extraSecrets: List<String> = emptyList()): String = buildString {
+        appendLine("OLENTU Scope-Audit Report")
+        appendLine("Program: ${ScopeAuditRedactor.redact(report.programName, extraSecrets, 80)}")
+        appendLine("Target: ${ScopeAuditRedactor.redact(report.targetDomain, extraSecrets, 128)} (${report.targetType.name})")
+        appendLine("Decision: ${report.decision}")
+        appendLine("Automation: ${report.automationStatus.name} | Reward: ${report.rewardStatus.name}")
+        appendLine("Requests sent: ${report.totalRequestsSent}")
+        if (report.haltedReason.isNotBlank()) {
+            appendLine("Note: ${ScopeAuditRedactor.redact(report.haltedReason, extraSecrets, 240)}")
+        }
+        appendLine()
+        appendLine("Findings (${report.findings.size}):")
+        report.findings.forEach { raw ->
+            val f = ScopeAuditRedactor.sanitizeFinding(raw, extraSecrets)
+            appendLine("- [${f.status.name}] ${f.checkName} (${f.targetDomain}): ${f.evidence}")
+        }
+        if (report.advisoryNotes.isNotEmpty()) {
+            appendLine()
+            appendLine("Advisory AI Notes:")
+            report.advisoryNotes.forEach { appendLine("- ${ScopeAuditRedactor.redact(it, extraSecrets, 600)}") }
+        }
+        if (report.omittedTestsNotice.isNotEmpty()) {
+            appendLine()
+            appendLine("Omitted Mutating Tests:")
+            report.omittedTestsNotice.forEach { appendLine("- $it") }
+        }
+        appendLine()
+        appendLine(report.limitationsNotice)
+    }.trim()
+
+    fun encodeResume(state: AuditResumeState, extraSecrets: List<String> = emptyList()): String {
+        val findingsArr = JSONArray(
+            state.findings.take(AuditConstants.MAX_FINDINGS_PER_REPORT).map {
+                val f = ScopeAuditRedactor.sanitizeFinding(it, extraSecrets)
+                JSONObject()
+                    .put("targetDomain", f.targetDomain)
+                    .put("checkName", f.checkName)
+                    .put("status", f.status.name)
+                    .put("evidence", f.evidence)
+                    .put("timestampMs", f.timestampMs)
+                    .put("category", f.category)
+            }
+        )
+        return JSONObject()
+            .put("schemaVersion", state.schemaVersion)
+            .put("runId", state.runId)
+            .put("programName", ScopeAuditRedactor.redact(state.programName, extraSecrets, 80))
+            .put("targetUrl", ScopeAuditRedactor.safeUrlForLog(state.targetUrl))
+            .put("targetDomain", ScopeAuditRedactor.redact(state.targetDomain, extraSecrets, 128))
+            .put("planDigest", state.planDigest)
+            .put("completedModules", JSONArray(state.completedModules))
+            .put("findings", findingsArr)
+            .put("requestsUsed", state.requestsUsed)
+            .put("updatedAtMs", state.updatedAtMs)
+            .put("haltedReason", ScopeAuditRedactor.redact(state.haltedReason, extraSecrets, 240))
+            .toString()
+    }
+
+    fun decodeResume(raw: String?): AuditResumeState? {
+        if (raw.isNullOrBlank()) return null
+        return runCatching {
+            val o = JSONObject(raw)
+            if (o.optInt("schemaVersion", -1) != AuditConstants.RESUME_SCHEMA_VERSION) return null
+            val completedArr = o.optJSONArray("completedModules") ?: JSONArray()
+            val completed = (0 until completedArr.length()).map { completedArr.optString(it) }.filter { it.isNotBlank() }
+            val findingsArr = o.optJSONArray("findings") ?: JSONArray()
+            val findings = (0 until minOf(findingsArr.length(), AuditConstants.MAX_FINDINGS_PER_REPORT)).mapNotNull { i ->
+                val f = findingsArr.optJSONObject(i) ?: return@mapNotNull null
+                AuditFinding(
+                    targetDomain = f.optString("targetDomain"),
+                    checkName = f.optString("checkName"),
+                    status = runCatching { CheckStatus.valueOf(f.optString("status")) }.getOrDefault(CheckStatus.INCONCLUSIVE),
+                    evidence = f.optString("evidence"),
+                    timestampMs = f.optLong("timestampMs", 0L),
+                    category = f.optString("category", "web")
+                )
+            }
+            AuditResumeState(
+                schemaVersion = o.optInt("schemaVersion", AuditConstants.RESUME_SCHEMA_VERSION),
+                runId = o.optString("runId"),
+                programName = o.optString("programName"),
+                targetUrl = o.optString("targetUrl"),
+                targetDomain = o.optString("targetDomain"),
+                planDigest = o.optString("planDigest"),
+                completedModules = completed,
+                findings = findings,
+                requestsUsed = o.optInt("requestsUsed", 0),
+                updatedAtMs = o.optLong("updatedAtMs", 0L),
+                haltedReason = o.optString("haltedReason")
+            )
+        }.getOrNull()
+    }
+}

@@ -35,6 +35,7 @@ import androidx.activity.ComponentActivity
 import com.prnv.agent.art.ApiKeysView
 import com.prnv.agent.art.HomeView
 import com.prnv.agent.art.OlentuSplashOverlay
+import com.prnv.agent.art.ScopeAuditView
 import com.prnv.agent.art.SetupView
 import com.prnv.agent.art.WelcomeView
 import com.prnv.agent.art.dp
@@ -59,12 +60,14 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
-    private enum class Page { WELCOME, ACCESS, HOME, API_KEYS }
+    private enum class Page { WELCOME, ACCESS, HOME, API_KEYS, SCOPE_AUDIT }
     private enum class AccessStep { INTRO, GUIDE, RETRY }
 
     private val config by lazy { AgentConfig(applicationContext) }
     private val vault by lazy { ApiVaultStorage(applicationContext) }
     private val testGate = GeminiGate()
+    private val scopeAuditStorage by lazy { ScopeAuditStorage(applicationContext) }
+    private val scopeAuditAi by lazy { ScopeAuditAiAdapter(vault, testGate) }
     private val setup by lazy { getSharedPreferences("setup", MODE_PRIVATE) }
     private val live get() = PrnvForeground.active != null
     private val connected get() = PrnvWindows.instance != null
@@ -81,7 +84,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var container: ScrollView
     private lateinit var homeHost: FrameLayout
     private lateinit var pages: FrameLayout
-    private val current get() = if (::page.isInitialized && (page == Page.HOME || page == Page.API_KEYS)) homeHost.getChildAt(homeHost.childCount - 1) else pages.getChildAt(pages.childCount - 1)
+    private val current get() = if (::page.isInitialized && (page == Page.HOME || page == Page.API_KEYS || page == Page.SCOPE_AUDIT)) homeHost.getChildAt(homeHost.childCount - 1) else pages.getChildAt(pages.childCount - 1)
     private lateinit var page: Page
     private var unwrapped = false
     private var accessStep = AccessStep.INTRO
@@ -273,8 +276,16 @@ class MainActivity : ComponentActivity() {
             ).apply {
                 bindSlots(vault.loadSlots())
             }
+            Page.SCOPE_AUDIT -> ScopeAuditView(
+                context = this,
+                storage = scopeAuditStorage,
+                aiGateway = scopeAuditAi,
+                uiScope = uiScope,
+                onChecklistUpdate = { state -> PrnvForeground.publishExternalChecklist(state) },
+                onBack = { show(Page.HOME) }
+            )
         }
-        if (next == Page.HOME || next == Page.API_KEYS) {
+        if (next == Page.HOME || next == Page.API_KEYS || next == Page.SCOPE_AUDIT) {
             liquidBackground.setActive(false)
             liquidBackground.visibility = View.GONE
             rootView.setBackgroundColor(0xFF0A0A0D.toInt())
@@ -311,7 +322,7 @@ class MainActivity : ComponentActivity() {
             container.scrollTo(0, 0)
         }
         onBackInvokedDispatcher.unregisterOnBackInvokedCallback(back)
-        if (next == Page.ACCESS || next == Page.API_KEYS) {
+        if (next == Page.ACCESS || next == Page.API_KEYS || next == Page.SCOPE_AUDIT) {
             onBackInvokedDispatcher.registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT, back)
         }
         refresh()
@@ -339,6 +350,7 @@ class MainActivity : ComponentActivity() {
                 }
             }
             Page.API_KEYS -> show(Page.HOME)
+            Page.SCOPE_AUDIT -> show(Page.HOME)
             else -> Unit
         }
     }
@@ -765,6 +777,10 @@ class MainActivity : ComponentActivity() {
         if (home != null) {
             options.menu.add(R.string.api_keys_menu).setOnMenuItemClickListener {
                 show(Page.API_KEYS)
+                true
+            }
+            options.menu.add(R.string.scope_audit_menu).setOnMenuItemClickListener {
+                show(Page.SCOPE_AUDIT)
                 true
             }
             val label = if (home.isSettingsExpanded()) "Hide settings" else getString(R.string.settings_menu)

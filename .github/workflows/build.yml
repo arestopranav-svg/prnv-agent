@@ -1,7 +1,7 @@
 name: Build APK
 on:
   push:
-    branches: [update1, update2, update3, update4, update5]
+    branches: [update1, update2, update3, update4, update5, update6]
   workflow_dispatch:
 jobs:
   build:

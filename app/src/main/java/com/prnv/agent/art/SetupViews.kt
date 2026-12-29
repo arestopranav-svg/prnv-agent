@@ -1567,19 +1567,6 @@ internal class HomeView(
             suppressToggles = false
         }
 
-        debugFieldsView.text = buildString {
-            appendLine("session: ${debugSnap.sessionLabel}  lines: ${debugSnap.totalLines}")
-            appendLine("state: ${debugSnap.state}  mic: ${debugSnap.micOwner}")
-            appendLine("wake: ${debugSnap.wakeMatch}")
-            appendLine("partial: ${debugSnap.partialTranscript}")
-            appendLine("final: ${debugSnap.finalTranscript}")
-            appendLine("parser: ${debugSnap.parserResult}")
-            appendLine("action: ${debugSnap.actionResult}")
-            appendLine("error: ${debugSnap.lastError}")
-            append("times: ${debugSnap.stageTimes}")
-        }
-        debugLogView.text = debugSnap.recentLog.ifBlank { "(no voice events logged yet)" }
-
         if (addWidget != null && !busy) {
             widgetOffer.visibility = VISIBLE
             widgetOffer.setOnClickListener { addWidget() }

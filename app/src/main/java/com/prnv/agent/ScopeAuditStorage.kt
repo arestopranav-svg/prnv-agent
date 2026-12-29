@@ -1,0 +1,266 @@
+package com.prnv.agent
+
+import android.content.Context
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
+import android.util.Base64
+import com.prnv.agent.core.audit.AuditConstants
+import com.prnv.agent.core.audit.AuditReport
+import com.prnv.agent.core.audit.AuditReportCodec
+import com.prnv.agent.core.audit.AuditResumeState
+import com.prnv.agent.core.audit.ProgramProfile
+import com.prnv.agent.core.audit.ShopifyTestCredentials
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.security.GeneralSecurityException
+import java.security.KeyStore
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
+import javax.crypto.spec.GCMParameterSpec
+
+/**
+ * On-device private storage for OLENTU Scope-Audit Engine.
+ * - ProgramProfile in MODE_PRIVATE SharedPreferences (no approvals persisted).
+ * - ShopifyTestCredentials encrypted with its OWN Android Keystore AES-256-GCM key alias
+ *   (`olentu_shopify_test_creds_aes_v1`), strictly separate from ApiVaultStorage.
+ * - Bounded report storage under filesDir/scope_audit_reports/ (max 20, atomic write, redacted).
+ * - Resume state stores completed module names + redacted findings only (NO approvals/creds/cookies).
+ */
+class ScopeAuditStorage(context: Context) {
+    private val appContext = context.applicationContext
+    private val profilePrefs = appContext.getSharedPreferences(PROFILE_PREFS, Context.MODE_PRIVATE)
+    private val shopifyPrefs = appContext.getSharedPreferences(SHOPIFY_PREFS, Context.MODE_PRIVATE)
+    private val resumePrefs = appContext.getSharedPreferences(RESUME_PREFS, Context.MODE_PRIVATE)
+    private val reportsDir = File(appContext.filesDir, REPORTS_DIR_NAME).apply { mkdirs() }
+
+    @Synchronized
+    fun loadProfile(): ProgramProfile {
+        val raw = profilePrefs.getString(KEY_PROFILE_JSON, null) ?: return ProgramProfile()
+        return runCatching {
+            val o = JSONObject(raw)
+            ProgramProfile(
+                programName = o.optString("programName"),
+                platformUsername = o.optString("platformUsername"),
+                targetUrl = o.optString("targetUrl"),
+                inScopeDomains = jsonArrayToList(o.optJSONArray("inScopeDomains")),
+                excludedDomains = jsonArrayToList(o.optJSONArray("excludedDomains")),
+                allowedPorts = o.optJSONArray("allowedPorts")?.let { arr ->
+                    (0 until arr.length()).map { arr.optInt(it) }.filter { it in 1..65535 }
+                }?.ifEmpty { listOf(80, 443) } ?: listOf(80, 443),
+                allowListedPrivateTargets = o.optBoolean("allowListedPrivateTargets", false),
+                automationRulesText = o.optString("automationRulesText"),
+                rewardInfoText = o.optString("rewardInfoText"),
+                minRequestIntervalMs = o.optLong("minRequestIntervalMs", AuditConstants.DEFAULT_RATE_LIMIT_MS),
+                maxRequestsPerRun = o.optInt("maxRequestsPerRun", AuditConstants.DEFAULT_MAX_REQUESTS_PER_RUN),
+                authorizedByUser = o.optBoolean("authorizedByUser", false),
+                shopifyModeEnabled = o.optBoolean("shopifyModeEnabled", false)
+            )
+        }.getOrDefault(ProgramProfile())
+    }
+
+    @Synchronized
+    fun saveProfile(profile: ProgramProfile): Boolean {
+        val o = JSONObject()
+            .put("programName", profile.programName.trim().take(120))
+            .put("platformUsername", profile.platformUsername.trim().take(80))
+            .put("targetUrl", profile.targetUrl.trim().take(300))
+            .put("inScopeDomains", JSONArray(profile.inScopeDomains.map { it.trim() }.filter { it.isNotEmpty() }))
+            .put("excludedDomains", JSONArray(profile.excludedDomains.map { it.trim() }.filter { it.isNotEmpty() }))
+            .put("allowedPorts", JSONArray(profile.allowedPorts.filter { it in 1..65535 }.ifEmpty { listOf(80, 443) }))
+            .put("allowListedPrivateTargets", profile.allowListedPrivateTargets)
+            .put("automationRulesText", profile.automationRulesText.trim().take(1_200))
+            .put("rewardInfoText", profile.rewardInfoText.trim().take(600))
+            .put("minRequestIntervalMs", profile.effectiveIntervalMs())
+            .put("maxRequestsPerRun", profile.effectiveMaxRequests())
+            .put("authorizedByUser", profile.authorizedByUser)
+            .put("shopifyModeEnabled", profile.shopifyModeEnabled)
+        return profilePrefs.edit().putString(KEY_PROFILE_JSON, o.toString()).commit()
+    }
+
+    /** Loads Shopify test credentials encrypted under its own Keystore alias (never API Vault). */
+    @Synchronized
+    fun loadShopifyCredentials(): ShopifyTestCredentials {
+        val encrypted = shopifyPrefs.getString(KEY_SHOPIFY_CIPHER, null)
+        val raw = if (!encrypted.isNullOrBlank()) {
+            ShopifyKeystoreCipher.decrypt(encrypted) ?: return ShopifyTestCredentials()
+        } else {
+            return ShopifyTestCredentials()
+        }
+        return runCatching {
+            val o = JSONObject(raw)
+            ShopifyTestCredentials(
+                storeADomain = o.optString("storeADomain"),
+                storeAClientId = o.optString("storeAClientId"),
+                storeAClientSecret = o.optString("storeAClientSecret"),
+                storeBEnabled = o.optBoolean("storeBEnabled", false),
+                storeBDomain = o.optString("storeBDomain"),
+                apiVersion = o.optString("apiVersion", AuditConstants.DEFAULT_SHOPIFY_API_VERSION),
+                expectedScopes = jsonArrayToList(o.optJSONArray("expectedScopes")),
+                oldApiVersions = jsonArrayToList(o.optJSONArray("oldApiVersions")).ifEmpty { listOf("2024-04", "2024-10") },
+                ownTestStoreConfirmed = o.optBoolean("ownTestStoreConfirmed", false)
+            )
+        }.getOrDefault(ShopifyTestCredentials())
+    }
+
+    /**
+     * Encrypts and stores Shopify test credentials with Android Keystore AES-256-GCM.
+     * Refuses plaintext fallback so secrets are never persisted unencrypted.
+     */
+    @Synchronized
+    fun saveShopifyCredentials(creds: ShopifyTestCredentials): Boolean {
+        val o = JSONObject()
+            .put("storeADomain", creds.storeADomain.trim())
+            .put("storeAClientId", creds.storeAClientId.trim())
+            .put("storeAClientSecret", creds.storeAClientSecret.trim())
+            .put("storeBEnabled", creds.storeBEnabled)
+            .put("storeBDomain", creds.storeBDomain.trim())
+            .put("apiVersion", creds.apiVersion.trim().ifEmpty { AuditConstants.DEFAULT_SHOPIFY_API_VERSION })
+            .put("expectedScopes", JSONArray(creds.expectedScopes.map { it.trim() }.filter { it.isNotEmpty() }))
+            .put("oldApiVersions", JSONArray(creds.oldApiVersions.map { it.trim() }.filter { it.isNotEmpty() }))
+            .put("ownTestStoreConfirmed", creds.ownTestStoreConfirmed)
+        val encrypted = ShopifyKeystoreCipher.encrypt(o.toString()) ?: return false
+        return shopifyPrefs.edit().putString(KEY_SHOPIFY_CIPHER, encrypted).commit()
+    }
+
+    @Synchronized
+    fun clearShopifyCredentials(): Boolean =
+        shopifyPrefs.edit().remove(KEY_SHOPIFY_CIPHER).commit()
+
+    @Synchronized
+    fun loadResumeState(): AuditResumeState? =
+        AuditReportCodec.decodeResume(resumePrefs.getString(KEY_RESUME_JSON, null))
+
+    @Synchronized
+    fun saveResumeState(state: AuditResumeState?, extraSecrets: List<String> = emptyList()): Boolean {
+        return if (state == null) {
+            resumePrefs.edit().remove(KEY_RESUME_JSON).commit()
+        } else {
+            val encoded = AuditReportCodec.encodeResume(state, extraSecrets)
+            resumePrefs.edit().putString(KEY_RESUME_JSON, encoded).commit()
+        }
+    }
+
+    @Synchronized
+    fun saveReport(report: AuditReport, extraSecrets: List<String> = emptyList()): Boolean {
+        val safeId = report.reportId.replace(Regex("""[^A-Za-z0-9_\-]"""), "_").take(48).ifEmpty { "rep_${System.currentTimeMillis()}" }
+        val targetFile = File(reportsDir, "$safeId.json")
+        val tmpFile = File(reportsDir, "$safeId.json.tmp")
+        val json = AuditReportCodec.toJson(report, extraSecrets).toString(2)
+        val ok = runCatching {
+            tmpFile.writeText(json, Charsets.UTF_8)
+            if (!tmpFile.renameTo(targetFile)) {
+                tmpFile.copyTo(targetFile, overwrite = true)
+                tmpFile.delete()
+            }
+            true
+        }.getOrElse {
+            runCatching { tmpFile.delete() }
+            false
+        }
+        pruneOldReports()
+        return ok
+    }
+
+    @Synchronized
+    fun listReports(): List<AuditReport> {
+        val files = reportsDir.listFiles { f -> f.isFile && f.name.endsWith(".json") }.orEmpty()
+        return files
+            .mapNotNull { file -> runCatching { AuditReportCodec.fromJson(file.readText(Charsets.UTF_8)) }.getOrNull() }
+            .sortedByDescending { it.createdAtMs }
+            .take(AuditConstants.MAX_SAVED_REPORTS)
+    }
+
+    @Synchronized
+    fun deleteReport(reportId: String): Boolean {
+        val safeId = reportId.replace(Regex("""[^A-Za-z0-9_\-]"""), "_")
+        val f = File(reportsDir, "$safeId.json")
+        return if (f.exists()) f.delete() else false
+    }
+
+    private fun pruneOldReports() {
+        val files = reportsDir.listFiles { f -> f.isFile && f.name.endsWith(".json") }.orEmpty()
+        if (files.size <= AuditConstants.MAX_SAVED_REPORTS) return
+        files
+            .sortedByDescending { it.lastModified() }
+            .drop(AuditConstants.MAX_SAVED_REPORTS)
+            .forEach { runCatching { it.delete() } }
+    }
+
+    private fun jsonArrayToList(arr: JSONArray?): List<String> {
+        if (arr == null) return emptyList()
+        return (0 until arr.length()).mapNotNull { arr.optString(it).trim().takeIf { s -> s.isNotEmpty() } }
+    }
+
+    private object ShopifyKeystoreCipher {
+        private const val KEYSTORE_PROVIDER = "AndroidKeyStore"
+        private const val KEY_ALIAS = "olentu_shopify_test_creds_aes_v1"
+        private const val TRANSFORMATION = "AES/GCM/NoPadding"
+        private const val GCM_TAG_BITS = 128
+
+        private fun getOrCreateKey(): SecretKey? = try {
+            val ks = KeyStore.getInstance(KEYSTORE_PROVIDER).apply { load(null) }
+            val existing = ks.getKey(KEY_ALIAS, null) as? SecretKey
+            if (existing != null) return existing
+            val gen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, KEYSTORE_PROVIDER)
+            gen.init(
+                KeyGenParameterSpec.Builder(
+                    KEY_ALIAS,
+                    KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
+                )
+                    .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                    .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                    .setKeySize(256)
+                    .build()
+            )
+            gen.generateKey()
+        } catch (_: GeneralSecurityException) {
+            null
+        } catch (_: RuntimeException) {
+            null
+        }
+
+        fun encrypt(plainText: String): String? = try {
+            val key = getOrCreateKey() ?: return null
+            val cipher = Cipher.getInstance(TRANSFORMATION)
+            cipher.init(Cipher.ENCRYPT_MODE, key)
+            val iv = cipher.iv
+            val ct = cipher.doFinal(plainText.toByteArray(Charsets.UTF_8))
+            val ivB64 = Base64.encodeToString(iv, Base64.NO_WRAP)
+            val ctB64 = Base64.encodeToString(ct, Base64.NO_WRAP)
+            "$ivB64:$ctB64"
+        } catch (_: GeneralSecurityException) {
+            null
+        } catch (_: RuntimeException) {
+            null
+        }
+
+        fun decrypt(encoded: String): String? = try {
+            val parts = encoded.split(':')
+            if (parts.size != 2) return null
+            val key = getOrCreateKey() ?: return null
+            val iv = Base64.decode(parts[0], Base64.NO_WRAP)
+            val ct = Base64.decode(parts[1], Base64.NO_WRAP)
+            val cipher = Cipher.getInstance(TRANSFORMATION)
+            cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(GCM_TAG_BITS, iv))
+            String(cipher.doFinal(ct), Charsets.UTF_8)
+        } catch (_: GeneralSecurityException) {
+            null
+        } catch (_: IllegalArgumentException) {
+            null
+        } catch (_: RuntimeException) {
+            null
+        }
+    }
+
+    companion object {
+        private const val PROFILE_PREFS = "scope_audit_profile"
+        private const val SHOPIFY_PREFS = "scope_audit_shopify_creds"
+        private const val RESUME_PREFS = "scope_audit_resume"
+        private const val REPORTS_DIR_NAME = "scope_audit_reports"
+        private const val KEY_PROFILE_JSON = "profile_v1"
+        private const val KEY_SHOPIFY_CIPHER = "shopify_creds_cipher_v1"
+        private const val KEY_RESUME_JSON = "resume_v1"
+    }
+}

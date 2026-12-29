@@ -126,6 +126,10 @@ class PrnvForeground : Service() {
                 notice = notice
             )
         }
+
+        internal fun publishExternalChecklist(state: SessionChecklistUiState) {
+            checklistStateFlow.value = state
+        }
     }
 
     private val main = Handler(Looper.getMainLooper())
@@ -2421,6 +2425,15 @@ class PrnvForeground : Service() {
                 ok = false,
                 resultCode = "open_url_rejected:${validation.reason}",
                 userMessage = "Blocked URL ($safeTarget): only http and https links are allowed."
+            )
+        }
+        val scopeBlockReason = com.prnv.agent.core.audit.ScopeAuditRuntime.checkNavigationUrl(rawUrl)
+        if (scopeBlockReason != null) {
+            Log.w(AgentConstants.LOG_TAG, "open_url blocked_by_scope_audit target=$safeTarget")
+            return UrlLaunchResult(
+                ok = false,
+                resultCode = "open_url_rejected:scope_audit_lock",
+                userMessage = "Blocked by Scope Audit Lock ($safeTarget): $scopeBlockReason"
             )
         }
 

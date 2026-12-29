@@ -337,6 +337,7 @@ internal class VoiceController(private val context: Context) {
         main.post {
             if (token != sessionToken) return@post
             cancelPendingStart()
+            val wasListening = listening
             listening = false
             activeCallback = null
             lastPartialText = ""
@@ -362,6 +363,24 @@ internal class VoiceController(private val context: Context) {
         private const val ONLINE_FALLBACK_DELAY_MS = 180L
         private const val BUSY_RETRY_DELAY_MS = 350L
         private const val TIMEOUT_RETRY_DELAY_MS = 250L
+
+        fun errorCodeName(code: Int): String = when (code) {
+            SpeechRecognizer.ERROR_AUDIO -> "AUDIO"
+            SpeechRecognizer.ERROR_CLIENT -> "CLIENT"
+            SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "INSUFFICIENT_PERMISSIONS"
+            SpeechRecognizer.ERROR_NETWORK -> "NETWORK"
+            SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> "NETWORK_TIMEOUT"
+            SpeechRecognizer.ERROR_NO_MATCH -> "NO_MATCH"
+            SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> "RECOGNIZER_BUSY"
+            SpeechRecognizer.ERROR_SERVER -> "SERVER"
+            SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "SPEECH_TIMEOUT"
+            SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED -> "LANGUAGE_NOT_SUPPORTED"
+            SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE -> "LANGUAGE_UNAVAILABLE"
+            SpeechRecognizer.ERROR_SERVER_DISCONNECTED -> "SERVER_DISCONNECTED"
+            SpeechRecognizer.ERROR_TOO_MANY_REQUESTS -> "TOO_MANY_REQUESTS"
+            SpeechRecognizer.ERROR_CANNOT_CHECK_SUPPORT -> "CANNOT_CHECK_SUPPORT"
+            else -> "UNKNOWN($code)"
+        }
 
         private val fillers = setOf("anisha", "please", "karo", "kar", "now", "hey", "ok", "okay")
         private val stopTokens = setOf("stop", "ruk", "ruko", "bas")
