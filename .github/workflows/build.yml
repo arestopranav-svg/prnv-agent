@@ -1,7 +1,7 @@
 name: Build APK
 on:
   push:
-    branches: [update1, update2, update3, update4, update5, update6]
+    branches: [main, update1, update2, update3, update4, update5, update6]
   workflow_dispatch:
 jobs:
   build:
@@ -12,6 +12,7 @@ jobs:
         with:
           distribution: temurin
           java-version: 17
+      - run: keytool -genkeypair -keystore debug.keystore -storepass android -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname CN=Android
       - run: chmod +x gradlew
       - run: ./gradlew testDebugUnitTest assembleDebug
       - uses: actions/upload-artifact@v4
