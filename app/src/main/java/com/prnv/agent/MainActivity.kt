@@ -5,6 +5,8 @@ import android.animation.ValueAnimator
 import android.app.AlertDialog
 import android.app.StatusBarManager
 import android.content.ActivityNotFoundException
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.ComponentName
 import android.content.ContentResolver
 import android.content.Intent
@@ -45,6 +47,7 @@ import com.prnv.agent.core.GeminiGate
 import com.prnv.agent.core.OnDeviceWakeWordEngine
 import com.prnv.agent.core.PrnvForeground
 import com.prnv.agent.core.PrnvWindows
+import com.prnv.agent.core.VoiceDebugLog
 import com.prnv.agent.core.VoiceStateMachine
 import com.prnv.agent.core.WakeWordService
 import kotlinx.coroutines.CoroutineScope
@@ -655,6 +658,14 @@ class MainActivity : ComponentActivity() {
                 Toast.makeText(this@MainActivity, R.string.tts_unavailable, Toast.LENGTH_LONG).show()
             }
         }
+    }
+
+    private fun copyDebugLog() {
+        val logText = VoiceDebugLog.buildCopyableLog(packageName)
+        val lineCount = VoiceDebugLog.snapshot.value.totalLines
+        val clipboard = getSystemService(ClipboardManager::class.java)
+        clipboard?.setPrimaryClip(ClipData.newPlainText("prnv_voice_log", logText))
+        Toast.makeText(this, getString(R.string.debug_log_copied, lineCount), Toast.LENGTH_SHORT).show()
     }
 
     private fun showError(text: String) {

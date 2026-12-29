@@ -82,15 +82,17 @@ internal class OnDeviceWakeWordEngine(
     }
 
     override fun pause() {
+        VoiceDebugLog.event("wake_pause", "wasPaused=$paused checkingPhrase=$checkingPhrase hadAudioRecord=${audioRecord != null} vadAlive=${vadThread?.isAlive == true} hadPhraseRec=${phraseRecognizer != null}")
         paused = true
         stopVadLoop()
-        main.post { destroyPhraseRecognizer() }
+        main.post { destroyPhraseRecognizer("pause_main_post") }
         VoiceStateMachine.releaseMic(VoiceStateMachine.MicOwner.WAKE_WORD)
         listener?.onStatusChanged("Paused")
     }
 
     override fun resume() {
         if (!running) return
+        VoiceDebugLog.event("wake_resume", "checkingPhrase=$checkingPhrase")
         paused = false
         if (!checkingPhrase) {
             listener?.onStatusChanged("Listening offline")
@@ -99,11 +101,12 @@ internal class OnDeviceWakeWordEngine(
     }
 
     override fun stop() {
+        VoiceDebugLog.event("wake_stop", "hadAudioRecord=${audioRecord != null} vadAlive=${vadThread?.isAlive == true} hadPhraseRec=${phraseRecognizer != null}")
         running = false
         paused = false
         checkingPhrase = false
         stopVadLoop()
-        main.post { destroyPhraseRecognizer() }
+        main.post { destroyPhraseRecognizer("stop_main_post") }
         VoiceStateMachine.releaseMic(VoiceStateMachine.MicOwner.WAKE_WORD)
         listener = null
     }
@@ -175,6 +178,7 @@ internal class OnDeviceWakeWordEngine(
 
                 try {
                     recorder.startRecording()
+                    VoiceDebugLog.event("wake_vad_started", "recState=${recorder.recordingState}")
                     while (running && !paused && !checkingPhrase &&
                         !VoiceStateMachine.isInPhoneCall() &&
                         !VoiceStateMachine.isSpeechGuardActive()
@@ -195,6 +199,7 @@ internal class OnDeviceWakeWordEngine(
                             consecutiveLoudChunks++
                             if (consecutiveLoudChunks >= 2) {
                                 // Release AudioRecord BEFORE opening on-device SpeechRecognizer.
+                                VoiceDebugLog.event("wake_vad_trigger", "rms=${"%.3f".format(rms)} thresh=${vadThreshold()}")
                                 break
                             }
                         } else {
@@ -203,10 +208,12 @@ internal class OnDeviceWakeWordEngine(
                     }
                 } catch (e: RuntimeException) {
                     Log.i(AgentConstants.LOG_TAG, "wake_vad_read_err: ${e.javaClass.simpleName}")
+                    VoiceDebugLog.event("wake_vad_read_err", e.javaClass.simpleName)
                 } finally {
-                    runCatching { recorder.stop() }
-                    runCatching { recorder.release() }
+                    val stopOk = runCatching { recorder.stop() }.isSuccess
+                    val releaseOk = runCatching { recorder.release() }.isSuccess
                     if (audioRecord === recorder) audioRecord = null
+                    VoiceDebugLog.event("wake_vad_released", "stopOk=$stopOk releaseOk=$releaseOk consecutiveLoud=$consecutiveLoudChunks paused=$paused running=$running")
                     VoiceStateMachine.releaseMic(VoiceStateMachine.MicOwner.WAKE_WORD)
                 }
 
@@ -230,17 +237,19 @@ internal class OnDeviceWakeWordEngine(
             main.postDelayed({ startVadLoopIfIdle() }, 400L)
             return
         }
-        destroyPhraseRecognizer()
+        destroyPhraseRecognizer("before_phrase_check")
         val rec = try {
             SpeechRecognizer.createOnDeviceSpeechRecognizer(context.applicationContext)
         } catch (e: RuntimeException) {
             Log.i(AgentConstants.LOG_TAG, "wake_on_device_create_err: ${e.javaClass.simpleName}")
+            VoiceDebugLog.event("wake_phrase_create_err", e.javaClass.simpleName)
             checkingPhrase = false
             VoiceStateMachine.releaseMic(VoiceStateMachine.MicOwner.WAKE_WORD)
             listener?.onUnavailable(unavailableReason())
             return
         }
         phraseRecognizer = rec
+        VoiceDebugLog.event("wake_phrase_start", "minConf=${minConfidence()}")
 
         val timeoutGuard = Runnable {
             if (checkingPhrase) {
@@ -262,6 +271,7 @@ internal class OnDeviceWakeWordEngine(
             override fun onError(error: Int) {
                 main.removeCallbacks(timeoutGuard)
                 Log.i(AgentConstants.LOG_TAG, "wake_sr_err code=$error")
+                VoiceDebugLog.event("wake_phrase_err", "code=$error name=${VoiceController.errorCodeName(error)}")
                 val delayMs = if (error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY) {
                     backoffMs.also {
                         backoffMs = (backoffMs * 2).coerceAtMost(AgentConstants.SPEECH_RETRY_BACKOFF_MAX_MS)
@@ -272,7 +282,10 @@ internal class OnDeviceWakeWordEngine(
 
             override fun onPartialResults(partialResults: Bundle?) {
                 val partials = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION).orEmpty()
-                if (partials.any { matchesWakeWord(it) }) {
+                val matched = partials.firstOrNull { matchesWakeWord(it) }
+                if (matched != null) {
+                    VoiceDebugLog.setWakeMatch("$matched (0.70)")
+                    VoiceDebugLog.event("wake_phrase_partial_hit", "text=\"$matched\" conf=0.70")
                     main.removeCallbacks(timeoutGuard)
                     finishPhraseCheck(detectedConfidence = 0.7f, retryDelayMs = AgentConstants.WAKE_COOLDOWN_MS)
                 }
@@ -283,13 +296,19 @@ internal class OnDeviceWakeWordEngine(
                 val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION).orEmpty()
                 val scores = results?.getFloatArray(SpeechRecognizer.CONFIDENCE_SCORES)
                 var bestConfidence = 0f
+                var matchedText = ""
                 for ((i, text) in matches.withIndex()) {
                     if (matchesWakeWord(text)) {
                         val score = scores?.getOrNull(i) ?: 0.7f
-                        if (score > bestConfidence) bestConfidence = score
+                        if (score > bestConfidence) {
+                            bestConfidence = score
+                            matchedText = text
+                        }
                     }
                 }
                 val accepted = bestConfidence >= minConfidence()
+                VoiceDebugLog.event("wake_phrase_results", "count=${matches.size} hit=\"$matchedText\" conf=$bestConfidence accepted=$accepted")
+                if (accepted) VoiceDebugLog.setWakeMatch("$matchedText (${"%.2f".format(bestConfidence)})")
                 finishPhraseCheck(
                     detectedConfidence = if (accepted) bestConfidence else 0f,
                     retryDelayMs = if (accepted) AgentConstants.WAKE_COOLDOWN_MS else 250L
@@ -316,7 +335,7 @@ internal class OnDeviceWakeWordEngine(
     }
 
     private fun finishPhraseCheck(detectedConfidence: Float, retryDelayMs: Long) {
-        destroyPhraseRecognizer()
+        destroyPhraseRecognizer("finish_phrase_check")
         VoiceStateMachine.releaseMic(VoiceStateMachine.MicOwner.WAKE_WORD)
         checkingPhrase = false
 
@@ -324,6 +343,7 @@ internal class OnDeviceWakeWordEngine(
         if (detectedConfidence > 0f && now - lastTriggerMs >= AgentConstants.WAKE_COOLDOWN_MS) {
             lastTriggerMs = now
             Log.i(AgentConstants.LOG_TAG, "wake_detected")
+            VoiceDebugLog.event("wake_detected", "conf=$detectedConfidence")
             listener?.onWakeDetected(detectedConfidence)
             // Stay paused while live command session takes over; WakeWordService resumes it after session ends.
             return
@@ -333,23 +353,29 @@ internal class OnDeviceWakeWordEngine(
         }
     }
 
-    private fun destroyPhraseRecognizer() {
+    private fun destroyPhraseRecognizer(caller: String = "unspecified") {
         val old = phraseRecognizer
         phraseRecognizer = null
         if (old != null) {
-            runCatching { old.cancel() }
-            runCatching { old.destroy() }
+            val cancelOk = runCatching { old.cancel() }.isSuccess
+            val destroyOk = runCatching { old.destroy() }.isSuccess
+            VoiceDebugLog.event("wake_phrase_destroy", "caller=$caller cancelOk=$cancelOk destroyOk=$destroyOk")
         }
     }
 
     private fun stopVadLoop() {
+        val hadRec = audioRecord != null
+        val threadAliveBefore = vadThread?.isAlive == true
+        var stopOk: Boolean? = null
+        var releaseOk: Boolean? = null
         audioRecord?.let { rec ->
-            runCatching { rec.stop() }
-            runCatching { rec.release() }
+            stopOk = runCatching { rec.stop() }.isSuccess
+            releaseOk = runCatching { rec.release() }.isSuccess
         }
         audioRecord = null
         vadThread?.interrupt()
         vadThread = null
+        VoiceDebugLog.event("wake_vad_stop_call", "hadRec=$hadRec stopOk=$stopOk releaseOk=$releaseOk threadAliveBefore=$threadAliveBefore")
     }
 
     private fun computeRms(pcm: ByteArray, length: Int): Float {

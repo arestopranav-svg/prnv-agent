@@ -49,11 +49,15 @@ internal class VoiceController(private val context: Context) {
             if (token != sessionToken) return@post
             cancelPendingStart()
             if (!VoiceStateMachine.acquireMic(VoiceStateMachine.MicOwner.COMMAND_RECOGNIZER)) {
+                VoiceDebugLog.setLastError("acquireMic=false (Microphone busy)")
+                VoiceDebugLog.event("sr_abort_mic_busy", "ttsActive=${VoiceStateMachine.isTtsActive()} guardRemainMs=${VoiceStateMachine.ttsGuardRemainingMs()}")
                 callback.onUnclearSpeech("Microphone busy")
                 return@post
             }
             if (!isAvailable()) {
                 VoiceStateMachine.releaseMic(VoiceStateMachine.MicOwner.COMMAND_RECOGNIZER)
+                VoiceDebugLog.setLastError("SpeechRecognizer.isRecognitionAvailable=false")
+                VoiceDebugLog.event("sr_unavailable")
                 callback.onFatalError("Speech recognition is not available on this phone.")
                 return@post
             }
@@ -337,17 +341,19 @@ internal class VoiceController(private val context: Context) {
             activeCallback = null
             lastPartialText = ""
             VoiceStateMachine.setRmsLevel(0f)
-            destroyRecognizerInternal()
+            destroyRecognizerInternal("stopListening")
             VoiceStateMachine.releaseMic(VoiceStateMachine.MicOwner.COMMAND_RECOGNIZER)
+            if (wasListening) VoiceDebugLog.event("sr_stop_listening")
         }
     }
 
-    private fun destroyRecognizerInternal() {
+    private fun destroyRecognizerInternal(caller: String = "unspecified") {
         val old = recognizer
         recognizer = null
         if (old != null) {
-            runCatching { old.cancel() }
-            runCatching { old.destroy() }
+            val cancelOk = runCatching { old.cancel() }.isSuccess
+            val destroyOk = runCatching { old.destroy() }.isSuccess
+            VoiceDebugLog.event("sr_destroyed", "caller=$caller cancelOk=$cancelOk destroyOk=$destroyOk")
         }
     }
 
