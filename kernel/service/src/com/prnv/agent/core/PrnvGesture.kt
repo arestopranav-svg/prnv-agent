@@ -19,14 +19,22 @@ internal class PrnvGesture(
 ) {
     private val main = Handler(Looper.getMainLooper())
 
-    fun toScreenPixels(normX: Int, normY: Int): Pair<Int, Int> {
-        val clampedX = normX.coerceIn(0, 1000)
-        val clampedY = normY.coerceIn(0, 1000)
-        val px = (screen.left + (clampedX / 1000f) * (screen.width() - 1).coerceAtLeast(1))
-            .roundToInt().coerceIn(screen.left, (screen.right - 1).coerceAtLeast(screen.left))
-        val py = (screen.top + (clampedY / 1000f) * (screen.height() - 1).coerceAtLeast(1))
-            .roundToInt().coerceIn(screen.top, (screen.bottom - 1).coerceAtLeast(screen.top))
-        return px to py
+    fun toScreenPixels(
+        normX: Int,
+        normY: Int,
+        screenshotWidth: Int = 0,
+        screenshotHeight: Int = 0
+    ): Pair<Int, Int> {
+        val frame = TapPolicy.ScreenFrame(
+            left = screen.left,
+            top = screen.top,
+            right = screen.right,
+            bottom = screen.bottom,
+            screenshotWidth = screenshotWidth,
+            screenshotHeight = screenshotHeight
+        )
+        val pt = TapPolicy.screenshotNormToScreenPx(normX, normY, frame)
+        return pt.x to pt.y
     }
 
     suspend fun tapPixels(px: Int, py: Int): Boolean {
@@ -43,9 +51,36 @@ internal class PrnvGesture(
         return dispatch(StrokeDescription(path, 0, durationMs))
     }
 
-    suspend fun tapNormalized(normX: Int, normY: Int): Boolean {
-        val (px, py) = toScreenPixels(normX, normY)
+    suspend fun tapNormalized(
+        normX: Int,
+        normY: Int,
+        screenshotWidth: Int = 0,
+        screenshotHeight: Int = 0
+    ): Boolean {
+        val (px, py) = toScreenPixels(normX, normY, screenshotWidth, screenshotHeight)
         return tapPixels(px, py)
+    }
+
+    /** Attempts a bounded two-finger pinch-out zoom inside [targetBounds] (or current screen bounds). */
+    suspend fun pinchZoomOut(targetBounds: Rect? = null): Boolean {
+        val area = targetBounds?.takeIf { it.width() >= 120 && it.height() >= 120 } ?: screen
+        val strokes = TapPolicy.buildPinchZoomOut(
+            TapPolicy.Box(area.left, area.top, area.right, area.bottom)
+        ) ?: return false
+        val (s1, s2) = strokes
+        val path1 = Path().apply {
+            moveTo(s1.first.x.toFloat(), s1.first.y.toFloat())
+            lineTo(s1.second.x.toFloat(), s1.second.y.toFloat())
+        }
+        val path2 = Path().apply {
+            moveTo(s2.first.x.toFloat(), s2.first.y.toFloat())
+            lineTo(s2.second.x.toFloat(), s2.second.y.toFloat())
+        }
+        val gesture = GestureDescription.Builder()
+            .addStroke(StrokeDescription(path1, 0, AgentConstants.TAP_PINCH_DURATION_MS))
+            .addStroke(StrokeDescription(path2, 0, AgentConstants.TAP_PINCH_DURATION_MS))
+            .build()
+        return dispatchGestureDesc(gesture)
     }
 
     fun clampSwipeCoordX(normX: Int): Int =
@@ -72,8 +107,10 @@ internal class PrnvGesture(
         return dispatch(StrokeDescription(path, 0, SWIPE_DURATION_MS))
     }
 
-    private suspend fun dispatch(stroke: StrokeDescription): Boolean = suspendCancellableCoroutine { cont ->
-        val gesture = GestureDescription.Builder().addStroke(stroke).build()
+    private suspend fun dispatch(stroke: StrokeDescription): Boolean =
+        dispatchGestureDesc(GestureDescription.Builder().addStroke(stroke).build())
+
+    private suspend fun dispatchGestureDesc(gesture: GestureDescription): Boolean = suspendCancellableCoroutine { cont ->
         val callback = object : AccessibilityService.GestureResultCallback() {
             override fun onCompleted(description: GestureDescription) {
                 if (cont.isActive) cont.resume(true)

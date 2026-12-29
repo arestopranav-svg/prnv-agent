@@ -29,6 +29,17 @@ internal object AgentConstants {
     const val START_SETTLE_MS = 250L
     const val TAP_TREE_POLL_INTERVAL_MS = 150L
     const val TAP_TREE_POLL_MAX_MS = 1_500L
+    const val TAP_VERIFY_SETTLE_MS = 120L
+    const val TAP_LOADING_POLL_INTERVAL_MS = 250L
+    const val TAP_LOADING_POLL_MAX_MS = 8_000L
+    const val TAP_MAX_RETRIES = 1
+    const val TAP_MIN_TARGET_DP = 28f
+    const val TAP_MAX_ZOOM_ATTEMPTS = 2
+    const val TAP_MAX_SCROLL_INTO_VIEW = 2
+    const val TAP_RETRY_OFFSET_FRACTION = 0.28f
+    const val TAP_PINCH_DURATION_MS = 320L
+    const val TAP_ZOOM_SETTLE_MS = 350L
+    const val TAP_LOG_LABEL_MAX_CHARS = 36
     const val APP_OPEN_POLL_INTERVAL_MS = 200L
     const val APP_OPEN_POLL_MAX_MS = 3_000L
     const val SEND_POLL_INTERVAL_MS = 150L

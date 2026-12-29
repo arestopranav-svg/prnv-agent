@@ -302,11 +302,40 @@ class PrnvWindows : AccessibilityService() {
         val editable: Boolean,
         val checked: Boolean,
         val sensitive: Boolean,
-        val node: AccessibilityNodeInfo?
+        val node: AccessibilityNodeInfo?,
+        val enabled: Boolean = true,
+        val visible: Boolean = true,
+        val selected: Boolean = false,
+        val focused: Boolean = false,
+        val expanded: Boolean = false,
+        val stateDescription: String = "",
+        val windowId: Int = -1,
+        val scrollable: Boolean = false,
+        val isProgress: Boolean = false
     ) {
         val centerX: Int get() = bounds.centerX()
         val centerY: Int get() = bounds.centerY()
         fun label(): String = text.ifBlank { desc }
+        internal fun toNodeInfo(): TapPolicy.NodeInfo = TapPolicy.NodeInfo(
+            index = index,
+            text = text,
+            desc = desc,
+            viewId = viewId,
+            className = className,
+            bounds = TapPolicy.Box(bounds.left, bounds.top, bounds.right, bounds.bottom),
+            clickable = clickable,
+            enabled = enabled,
+            visible = visible,
+            editable = editable,
+            checked = checked,
+            selected = selected,
+            focused = focused,
+            expanded = expanded,
+            stateDescription = stateDescription,
+            windowId = windowId,
+            scrollable = scrollable,
+            isProgress = isProgress
+        )
     }
 
     data class TreeSnapshot(
@@ -315,8 +344,25 @@ class PrnvWindows : AccessibilityService() {
         val screenTextHint: String,
         val nodes: List<NodeSnapshot>,
         val treeHash: Int,
-        val isSparse: Boolean
+        val isSparse: Boolean,
+        val windowId: Int = -1,
+        val urlBarHash: Int = 0,
+        val keyboardVisible: Boolean = false,
+        val dialogVisible: Boolean = false,
+        val hasWebView: Boolean = false,
+        val contentBounds: Rect = Rect(),
+        val density: Float = 1f
     ) {
+        internal fun toVerifySnapshot(): TapPolicy.VerifySnapshot = TapPolicy.VerifySnapshot(
+            pkg = currentPackage,
+            windowId = windowId,
+            urlBarHash = urlBarHash,
+            keyboardVisible = keyboardVisible,
+            dialogVisible = dialogVisible,
+            nodes = nodes.map { it.toNodeInfo() },
+            hasWebView = hasWebView,
+            isSparse = isSparse
+        )
         fun findNodeByIndex(index: Int): NodeSnapshot? = nodes.firstOrNull { it.index == index }
 
         fun findNodeAt(xPx: Int, yPx: Int): NodeSnapshot? {
@@ -428,6 +474,21 @@ class PrnvWindows : AccessibilityService() {
         var meaningfulCount = 0
         var hasWebView = false
 
+        val rootBounds = Rect()
+        root.getBoundsInScreen(rootBounds)
+        val rootWindowId = root.windowId
+        val rootCls = root.className?.toString().orEmpty()
+        var dialogVisible = rootCls.contains("Dialog", ignoreCase = true) ||
+            rootCls.contains("Popup", ignoreCase = true) ||
+            windows.any { w ->
+                w.type == AccessibilityWindowInfo.TYPE_APPLICATION &&
+                    w.id == rootWindowId &&
+                    (w.title?.toString()?.contains("dialog", ignoreCase = true) == true)
+            }
+        var urlBarHash = 0
+        val keyboardVisible = isKeyboardVisible()
+        val density = resources.displayMetrics.density
+
         while (queue.isNotEmpty() && snapshots.size < maxNodes) {
             val node = queue.removeFirst()
             if (node.packageName?.toString() == AgentConstants.OWN_PACKAGE) continue
@@ -441,6 +502,9 @@ class PrnvWindows : AccessibilityService() {
 
             val cls = node.className?.toString().orEmpty().substringAfterLast('.')
             if (cls.contains("WebView", ignoreCase = true)) hasWebView = true
+            if (cls.contains("Dialog", ignoreCase = true) || cls.contains("AlertDialog", ignoreCase = true)) {
+                dialogVisible = true
+            }
 
             val isPassword = node.isPassword || PrnvEditor.sensitive(node.inputType)
             val sensitive = isPassword || AgentSafety.isSensitiveNode(node)
@@ -449,11 +513,28 @@ class PrnvWindows : AccessibilityService() {
             else node.text?.toString().orEmpty().trim().take(maxChars)
             val rawDesc = node.contentDescription?.toString().orEmpty().trim().take(maxChars)
             val viewId = node.viewIdResourceName?.substringAfterLast('/').orEmpty().take(50)
+            if (urlBarHash == 0 && !sensitive &&
+                (viewId.equals("url_bar", true) || viewId.equals("location_bar", true) ||
+                    viewId.contains("url_bar", true)) &&
+                !node.text.isNullOrBlank()
+            ) {
+                // Hash the full URL bar text locally so verification detects navigation without ever logging URLs.
+                urlBarHash = node.text.toString().hashCode()
+            }
             val clickable = node.isClickable
             val editable = node.isEditable
             val checked = node.isCheckable && node.isChecked
+            val enabled = node.isEnabled
+            val selected = node.isSelected
+            val focused = node.isFocused
+            val expanded = node.actionList.any { it.id == AccessibilityNodeInfo.ACTION_COLLAPSE }
+            val stateDesc = node.stateDescription?.toString().orEmpty().trim().take(40)
+            val scrollable = node.isScrollable
+            val isProgress = cls.contains("ProgressBar", ignoreCase = true) ||
+                cls.contains("Progress", ignoreCase = true) ||
+                (node.rangeInfo != null && !cls.contains("SeekBar", ignoreCase = true) && !cls.contains("RatingBar", ignoreCase = true))
 
-            if (rawText.isEmpty() && rawDesc.isEmpty() && !clickable && !editable && !checked && !sensitive) {
+            if (rawText.isEmpty() && rawDesc.isEmpty() && !clickable && !editable && !checked && !sensitive && !isProgress) {
                 continue
             }
 
@@ -473,7 +554,16 @@ class PrnvWindows : AccessibilityService() {
                     editable = editable,
                     checked = checked,
                     sensitive = sensitive,
-                    node = node
+                    node = node,
+                    enabled = enabled,
+                    visible = true,
+                    selected = selected,
+                    focused = focused,
+                    expanded = expanded,
+                    stateDescription = stateDesc,
+                    windowId = node.windowId,
+                    scrollable = scrollable,
+                    isProgress = isProgress
                 )
             )
             if (textHintBuilder.length < 1500 && !sensitive) {
@@ -520,14 +610,58 @@ class PrnvWindows : AccessibilityService() {
             screenTextHint = textHintBuilder.toString(),
             nodes = snapshots,
             treeHash = hashBuilder.toString().hashCode(),
-            isSparse = isSparse
+            isSparse = isSparse,
+            windowId = rootWindowId,
+            urlBarHash = urlBarHash,
+            keyboardVisible = keyboardVisible,
+            dialogVisible = dialogVisible,
+            hasWebView = hasWebView,
+            contentBounds = rootBounds,
+            density = density
         )
+    }
+
+    /** Returns true when the refreshed node or an immediate clickable ancestor advertises ACTION_CLICK. */
+    fun supportsActionClick(snapshot: NodeSnapshot): Boolean {
+        val raw = snapshot.node ?: return false
+        if (!runCatching { raw.refresh() }.getOrDefault(false)) return false
+        if (!raw.isVisibleToUser || !raw.isEnabled) return false
+        var current: AccessibilityNodeInfo? = raw
+        var depth = 0
+        while (current != null && depth <= 4) {
+            if (current.isClickable && current.isEnabled && current.isVisibleToUser) return true
+            if (current.actionList.any { it.id == AccessibilityNodeInfo.ACTION_CLICK } && current.isEnabled) return true
+            current = current.parent
+            depth++
+        }
+        return false
+    }
+
+    /** Attempts to bring an off-screen or clipped node into view via ACTION_SHOW_ON_SCREEN or ancestor scroll. */
+    fun scrollNodeIntoView(snapshot: NodeSnapshot): Boolean {
+        val raw = snapshot.node ?: return false
+        if (!runCatching { raw.refresh() }.getOrDefault(false)) return false
+        if (raw.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_SHOW_ON_SCREEN.id)) {
+            return true
+        }
+        var current: AccessibilityNodeInfo? = raw.parent
+        var depth = 0
+        while (current != null && depth <= 6) {
+            if (current.isScrollable) {
+                if (current.performAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD)) return true
+                if (current.performAction(AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD)) return true
+            }
+            current = current.parent
+            depth++
+        }
+        return false
     }
 
     /** Clicks the given node or walks up to a clickable parent using ACTION_CLICK. */
     fun clickNode(snapshot: NodeSnapshot, onBlocked: (String) -> Unit = {}): Boolean {
         val raw = snapshot.node ?: return false
         if (!runCatching { raw.refresh() }.getOrDefault(false)) return false
+        if (!raw.isVisibleToUser || !raw.isEnabled) return false
         val selfLabel = listOfNotNull(raw.text?.toString(), raw.contentDescription?.toString()).joinToString(" ")
         if (AgentSafety.isHardBlockedLabel(selfLabel)) {
             onBlocked(selfLabel.take(80))
@@ -536,7 +670,7 @@ class PrnvWindows : AccessibilityService() {
         var current: AccessibilityNodeInfo? = raw
         var depth = 0
         while (current != null && depth <= 4) {
-            if (current.isClickable && current.isEnabled) {
+            if (current.isClickable && current.isEnabled && current.isVisibleToUser) {
                 val parentLabel = listOfNotNull(current.text?.toString(), current.contentDescription?.toString()).joinToString(" ")
                 if (AgentSafety.isHardBlockedLabel(parentLabel)) {
                     onBlocked(parentLabel.take(80))

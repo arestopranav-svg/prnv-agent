@@ -83,6 +83,31 @@ internal object AgentSafety {
         return payTerms.containsMatchIn(value) || hardBlockRemoveTerms.containsMatchIn(value)
     }
 
+    enum class CommandTapPolicy { ALLOW, REQUIRE_APPROVAL, HARD_BLOCK }
+
+    /**
+     * Pure policy helper for payment/remove targets:
+     * - Without an explicit matching user command, returns HARD_BLOCK.
+     * - With an explicit matching user command (never web/app/model text), returns REQUIRE_APPROVAL (never auto-approve).
+     * - Existing hard-block rules in classifyAction remain stricter where applied.
+     */
+    fun evaluateTapCommandPolicy(
+        targetLabel: String,
+        targetDesc: String?,
+        userCommand: String
+    ): CommandTapPolicy {
+        val combined = listOfNotNull(targetLabel, targetDesc).joinToString(" ")
+        val isPayOrRemove = isHardBlockedLabel(combined)
+        if (!isPayOrRemove) return CommandTapPolicy.ALLOW
+
+        val cmd = userCommand.trim()
+        if (cmd.isEmpty()) return CommandTapPolicy.HARD_BLOCK
+        val cmdMatchesPay = payTerms.containsMatchIn(combined) && payTerms.containsMatchIn(cmd)
+        val cmdMatchesRemove = hardBlockRemoveTerms.containsMatchIn(combined) &&
+            (hardBlockRemoveTerms.containsMatchIn(cmd) || Regex("""\bdelete\b""", RegexOption.IGNORE_CASE).containsMatchIn(cmd))
+        return if (cmdMatchesPay || cmdMatchesRemove) CommandTapPolicy.REQUIRE_APPROVAL else CommandTapPolicy.HARD_BLOCK
+    }
+
     fun classifyAction(
         action: GeminiClient.Action,
         currentPackage: String,

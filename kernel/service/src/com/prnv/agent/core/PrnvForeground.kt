@@ -649,6 +649,9 @@ class PrnvForeground : Service() {
         var lastScreenshot: String? = null
         var lastScreenshotTreeHash: Int? = null
         var lastScreenshotBytes = 0
+        var lastScreenshotWidth = 0
+        var lastScreenshotHeight = 0
+        val blockedTapKeys = mutableSetOf<String>()
         val imagedTreeHashes = mutableSetOf<Int>()
         var unchangedLocalWaits = 0
         var notifiedUnchangedHash: Int? = null
@@ -849,6 +852,8 @@ class PrnvForeground : Service() {
                             lastScreenshot = shot.base64Jpeg
                             lastScreenshotTreeHash = tree.treeHash
                             lastScreenshotBytes = shot.sizeBytes
+                            lastScreenshotWidth = shot.width
+                            lastScreenshotHeight = shot.height
                             imagedTreeHashes.add(tree.treeHash)
                             if (shot.isMostlyBlack) {
                                 addProblem(problems, "Android blocked screenshot (secure/black window).")
@@ -946,6 +951,9 @@ class PrnvForeground : Service() {
                             lastScreenshot = lastScreenshot,
                             lastScreenshotTreeHash = lastScreenshotTreeHash,
                             lastScreenshotBytes = lastScreenshotBytes,
+                            screenshotWidth = lastScreenshotWidth,
+                            screenshotHeight = lastScreenshotHeight,
+                            blockedTapKeys = blockedTapKeys,
                             findings = findings,
                             history = history,
                             plainSteps = plainSteps,
@@ -1014,6 +1022,9 @@ class PrnvForeground : Service() {
         lastScreenshot: String?,
         lastScreenshotTreeHash: Int?,
         lastScreenshotBytes: Int,
+        screenshotWidth: Int,
+        screenshotHeight: Int,
+        blockedTapKeys: MutableSet<String>,
         findings: MutableList<String>,
         history: MutableList<String>,
         plainSteps: MutableList<String>,
@@ -1103,8 +1114,8 @@ class PrnvForeground : Service() {
                     return BatchOutcome(false, didExecuteAction = executedAny, lastActionWasWait = true)
                 }
 
-                val targetNode = resolveTargetNode(action, liveTree)
-                val tapPixels = resolveTapPixels(action, targetNode)
+                val targetNode = resolveTargetNode(action, liveTree, screenshotWidth, screenshotHeight)
+                val tapPixels = resolveTapPixels(action, targetNode, screenshotWidth, screenshotHeight)
                 val screenArea = screen.width().toLong() * screen.height().toLong()
                 val safetyNodeText = if (action.type == "tap" || action.type == "send") {
                     liveTree.collectSafetyLabelsAt(
@@ -1163,7 +1174,18 @@ class PrnvForeground : Service() {
                 val liveLabel = describeAction(action, targetNode)
                 updateStatus(liveLabel)
                 Log.i(AgentConstants.LOG_TAG, "step=$step action=${action.type} batch=${idx + 1}/${actions.size}")
-                val result = executeSingleAction(action, targetNode, problems)
+                val actionOutcome = executeSingleAction(
+                    step = step,
+                    action = action,
+                    liveTree = liveTree,
+                    targetNode = targetNode,
+                    screenshotWidth = screenshotWidth,
+                    screenshotHeight = screenshotHeight,
+                    loopGuard = loopGuard,
+                    blockedTapKeys = blockedTapKeys,
+                    problems = problems
+                )
+                val result = actionOutcome.result
                 executedAny = true
                 history.add("${action.summary()} -> $result")
                 if (result.startsWith("ok")) addPlainStep(plainSteps, liveLabel)
@@ -1189,6 +1211,19 @@ class PrnvForeground : Service() {
                     return BatchOutcome(true)
                 }
 
+                val tapAbort = action.type == "tap" && TapPolicy.shouldAbortBatchAfterTap(result, actionOutcome.verifyResult)
+                if (tapAbort) {
+                    val safeNote = result.substringAfter(':', missingDelimiterValue = result)
+                    if (result.startsWith("tap_loading_timeout")) {
+                        addProblem(problems, "Timed out waiting for the page or reply to finish loading.")
+                    } else if (result.startsWith("tap_unchanged")) {
+                        addProblem(problems, "Tap had no effect after retry; element blocked for this task.")
+                    } else if (result.startsWith("target_unverified")) {
+                        addProblem(problems, "Refused uncertain tap ($safeNote).")
+                    }
+                    return BatchOutcome(false, forceScreenshotNext = forceScreenshotNext, didExecuteAction = executedAny)
+                }
+
                 val abortBatch = result.startsWith("target_not_found") ||
                     result.startsWith("type_failed") ||
                     result.startsWith("terminal_failed") ||
@@ -1207,7 +1242,7 @@ class PrnvForeground : Service() {
 
                 if (idx < actions.lastIndex) {
                     delay(AgentConstants.BATCH_ACTION_SETTLE_MS)
-                } else if (action.type in setOf("tap", "swipe")) {
+                } else if (action.type == "swipe") {
                     waitForTreeChange(liveTree.treeHash)
                 }
             }
@@ -1355,21 +1390,47 @@ class PrnvForeground : Service() {
         return BatchOutcome(stopLoop = false, forceScreenshotNext = false, loopDirective = directive)
     }
 
+    private data class ActionExecutionResult(
+        val result: String,
+        val verifyResult: TapPolicy.VerifyResult? = null
+    )
+
     private fun resolveTapPixels(
         action: GeminiClient.Action,
-        targetNode: PrnvWindows.NodeSnapshot?
+        targetNode: PrnvWindows.NodeSnapshot?,
+        screenshotWidth: Int = 0,
+        screenshotHeight: Int = 0
     ): Pair<Int, Int>? {
         if (action.type != "tap" && action.type != "send") return null
         if (targetNode != null && targetNode.bounds.width() > 0 && targetNode.bounds.height() > 0) {
-            return targetNode.centerX to targetNode.centerY
+            val vis = visibleBoundsForCurrentScreen(targetNode.bounds)
+            return if (vis != null) vis.centerX to vis.centerY else targetNode.centerX to targetNode.centerY
         }
         val g = gesture ?: return null
-        return if (action.x > 0 || action.y > 0) g.toScreenPixels(action.x, action.y) else null
+        return if (action.x > 0 || action.y > 0) {
+            g.toScreenPixels(action.x, action.y, screenshotWidth, screenshotHeight)
+        } else null
+    }
+
+    private fun visibleBoundsForCurrentScreen(
+        nodeBounds: Rect,
+        windowBounds: Rect? = null
+    ): TapPolicy.Box? {
+        val screenBox = TapPolicy.Box(screen.left, screen.top, screen.right, screen.bottom)
+        val clippedScreen = if (windowBounds != null && windowBounds.width() > 0 && windowBounds.height() > 0) {
+            screenBox.intersect(TapPolicy.Box(windowBounds.left, windowBounds.top, windowBounds.right, windowBounds.bottom)) ?: screenBox
+        } else screenBox
+        return TapPolicy.visibleIntersection(
+            TapPolicy.Box(nodeBounds.left, nodeBounds.top, nodeBounds.right, nodeBounds.bottom),
+            clippedScreen
+        )
     }
 
     private fun resolveTargetNode(
         action: GeminiClient.Action,
-        tree: PrnvWindows.TreeSnapshot
+        tree: PrnvWindows.TreeSnapshot,
+        screenshotWidth: Int = 0,
+        screenshotHeight: Int = 0
     ): PrnvWindows.NodeSnapshot? {
         if (action.type == "tap" || action.type == "send") {
             if (action.type == "tap" && action.index >= 0) {
@@ -1377,7 +1438,7 @@ class PrnvForeground : Service() {
             }
             val g = gesture ?: return null
             if (action.x > 0 || action.y > 0) {
-                val (px, py) = g.toScreenPixels(action.x, action.y)
+                val (px, py) = g.toScreenPixels(action.x, action.y, screenshotWidth, screenshotHeight)
                 return tree.findNodeAt(px, py)
             }
         }
@@ -1401,33 +1462,54 @@ class PrnvForeground : Service() {
     }
 
     private suspend fun executeSingleAction(
+        step: Int,
         action: GeminiClient.Action,
+        liveTree: PrnvWindows.TreeSnapshot,
         targetNode: PrnvWindows.NodeSnapshot?,
+        screenshotWidth: Int,
+        screenshotHeight: Int,
+        loopGuard: AgentLoopGuard,
+        blockedTapKeys: MutableSet<String>,
         problems: MutableList<String>
-    ): String {
-        val g = gesture ?: return "no_gesture"
+    ): ActionExecutionResult {
+        val g = gesture ?: return ActionExecutionResult("no_gesture")
         return when (action.type) {
-            "tap" -> executeTap(action, targetNode, g)
-            "swipe" -> if (g.swipeNormalized(action.x, action.y, action.x2, action.y2)) "ok" else "swipe_failed"
-            "type" -> when (val r = PrnvEditor.typeText(ax, action.text)) {
-                PrnvEditor.TypeResult.Ok -> {
-                    lastTypedText = action.text
-                    "ok"
+            "tap" -> executeVerifiedTap(
+                step = step,
+                action = action,
+                initialTree = liveTree,
+                initialTarget = targetNode,
+                screenshotWidth = screenshotWidth,
+                screenshotHeight = screenshotHeight,
+                g = g,
+                loopGuard = loopGuard,
+                blockedTapKeys = blockedTapKeys,
+                problems = problems
+            )
+            "swipe" -> ActionExecutionResult(
+                if (g.swipeNormalized(action.x, action.y, action.x2, action.y2)) "ok" else "swipe_failed"
+            )
+            "type" -> ActionExecutionResult(
+                when (val r = PrnvEditor.typeText(ax, action.text)) {
+                    PrnvEditor.TypeResult.Ok -> {
+                        lastTypedText = action.text
+                        "ok"
+                    }
+                    PrnvEditor.TypeResult.SensitiveField -> "sensitive_blocked"
+                    is PrnvEditor.TypeResult.Failed -> "type_failed:${r.reason}"
                 }
-                PrnvEditor.TypeResult.SensitiveField -> "sensitive_blocked"
-                is PrnvEditor.TypeResult.Failed -> "type_failed:${r.reason}"
-            }
-            "terminal_type" -> executeTerminalType(action.command, action.enter, g, problems)
-            "send" -> executeSendWithVerification(action, g, problems)
-            "back" -> if (ax.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK)) "ok" else "back_failed"
-            "home" -> if (ax.performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME)) "ok" else "home_failed"
-            "open_app" -> openApp(action.pkg, g)
+            )
+            "terminal_type" -> ActionExecutionResult(executeTerminalType(action.command, action.enter, g, problems))
+            "send" -> ActionExecutionResult(executeSendWithVerification(action, g, problems))
+            "back" -> ActionExecutionResult(if (ax.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK)) "ok" else "back_failed")
+            "home" -> ActionExecutionResult(if (ax.performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME)) "ok" else "home_failed")
+            "open_app" -> ActionExecutionResult(openApp(action.pkg, g))
             "open_url" -> {
                 val launch = openUrl(action.url)
                 if (!launch.ok) addProblem(problems, launch.userMessage)
-                launch.resultCode
+                ActionExecutionResult(launch.resultCode)
             }
-            else -> "unknown"
+            else -> ActionExecutionResult("unknown")
         }
     }
 
@@ -1502,21 +1584,330 @@ class PrnvForeground : Service() {
         return "ok:terminal_paste$enterNote"
     }
 
-    private suspend fun executeTap(
+    private suspend fun executeVerifiedTap(
+        step: Int,
         action: GeminiClient.Action,
-        targetNode: PrnvWindows.NodeSnapshot?,
-        g: PrnvGesture
-    ): String {
-        if (targetNode != null) {
-            var blockedLabel: String? = null
-            if (ax.clickNode(targetNode) { blockedLabel = it }) return "ok:node_click"
-            if (blockedLabel != null) return "safety_blocked:$blockedLabel"
-            if (g.tapPixels(targetNode.centerX, targetNode.centerY)) return "ok:node_center"
+        initialTree: PrnvWindows.TreeSnapshot,
+        initialTarget: PrnvWindows.NodeSnapshot?,
+        screenshotWidth: Int,
+        screenshotHeight: Int,
+        g: PrnvGesture,
+        loopGuard: AgentLoopGuard,
+        blockedTapKeys: MutableSet<String>,
+        problems: MutableList<String>
+    ): ActionExecutionResult {
+        var currentTree = initialTree
+        val fallbackPt = if (action.x > 0 || action.y > 0) {
+            val (px, py) = g.toScreenPixels(action.x, action.y, screenshotWidth, screenshotHeight)
+            TapPolicy.Pt(px, py)
+        } else null
+
+        val validation = TapPolicy.validateTargetBeforeTap(
+            expected = initialTarget?.toNodeInfo(),
+            liveNodes = currentTree.nodes.map { it.toNodeInfo() },
+            actionIndex = action.index,
+            fallbackCoord = fallbackPt,
+            hasWebView = currentTree.hasWebView
+        )
+        if (validation is TapPolicy.TargetValidation.Rejected) {
+            logTapVerify(
+                step = step,
+                label = initialTarget?.label().orEmpty().ifBlank { action.reason },
+                method = "none",
+                pt = fallbackPt,
+                bounds = initialTarget?.let { TapPolicy.Box(it.bounds.left, it.bounds.top, it.bounds.right, it.bounds.bottom) },
+                verify = TapPolicy.VerifyResult.UNVERIFIABLE,
+                retry = 0,
+                result = "target_unverified:${validation.reason}"
+            )
+            return ActionExecutionResult("target_unverified:${validation.reason}", TapPolicy.VerifyResult.UNVERIFIABLE)
         }
-        if (action.index >= 0 && action.x == 0 && action.y == 0) {
-            return "target_not_found:index_${action.index}"
+
+        val resolvedTarget = currentTree.nodes.firstOrNull {
+            val info = (validation as TapPolicy.TargetValidation.Valid).node
+            it.index == info.index && it.bounds.left == info.bounds.left && it.bounds.top == info.bounds.top
+        } ?: initialTarget ?: return ActionExecutionResult("target_unverified:missing_node", TapPolicy.VerifyResult.UNVERIFIABLE)
+        var target: PrnvWindows.NodeSnapshot = resolvedTarget
+
+        val blockKey = TapPolicy.elementBlockKey(currentTree.windowId, currentTree.currentPackage, target.toNodeInfo())
+        if (blockKey in blockedTapKeys) {
+            logTapVerify(
+                step = step,
+                label = target.label(),
+                method = "none",
+                pt = null,
+                bounds = TapPolicy.Box(target.bounds.left, target.bounds.top, target.bounds.right, target.bounds.bottom),
+                verify = TapPolicy.VerifyResult.UNCHANGED,
+                retry = 0,
+                result = "tap_blocked:previously_failed"
+            )
+            return ActionExecutionResult("tap_blocked:previously_failed", TapPolicy.VerifyResult.UNCHANGED)
         }
-        return if (g.tapNormalized(action.x, action.y)) "ok:coords" else "tap_failed"
+
+        // Scroll off-screen/clipped target into view (bounded).
+        var scrollAttempts = 0
+        var visibleScreen = screenBoxForWindow(currentTree.contentBounds)
+        var targetBox = TapPolicy.Box(target.bounds.left, target.bounds.top, target.bounds.right, target.bounds.bottom)
+        while (TapPolicy.isMostlyOffScreen(targetBox, visibleScreen) && scrollAttempts < AgentConstants.TAP_MAX_SCROLL_INTO_VIEW) {
+            scrollAttempts++
+            if (!ax.scrollNodeIntoView(target)) break
+            delay(AgentConstants.TAP_VERIFY_SETTLE_MS)
+            currentTree = ax.dumpTreeSummary()
+            visibleScreen = screenBoxForCurrentScreen(currentTree.contentBounds)
+            val reVal = TapPolicy.validateTargetBeforeTap(
+                expected = target.toNodeInfo().copy(bounds = targetBox),
+                liveNodes = currentTree.nodes.map { it.toNodeInfo() },
+                actionIndex = target.index,
+                hasWebView = currentTree.hasWebView
+            )
+            if (reVal !is TapPolicy.TargetValidation.Valid) break
+            target = currentTree.nodes.firstOrNull { it.index == reVal.node.index } ?: break
+            targetBox = TapPolicy.Box(target.bounds.left, target.bounds.top, target.bounds.right, target.bounds.bottom)
+        }
+
+        // Chrome desktop / WebView small element handling: bounded pinch-zoom-out before tapping.
+        val isChromeOrWeb = currentTree.hasWebView || UrlHelper.isLikelyBrowserPackage(currentTree.currentPackage)
+        var zoomAttempts = 0
+        if (isChromeOrWeb && TapPolicy.isSmallElement(targetBox, currentTree.density)) {
+            val prevArea = targetBox.area
+            while (TapPolicy.canAttemptZoom(zoomAttempts) &&
+                TapPolicy.isSmallElement(targetBox, currentTree.density)
+            ) {
+                zoomAttempts++
+                val zoomed = g.pinchZoomOut(currentTree.contentBounds.takeIf { it.width() >= 120 && it.height() >= 120 } ?: screen)
+                if (!zoomed) {
+                    addProblem(problems, "Could not zoom small web element (page may disable pinch zoom).")
+                    break
+                }
+                delay(AgentConstants.TAP_ZOOM_SETTLE_MS)
+                currentTree = ax.dumpTreeSummary()
+                visibleScreen = screenBoxForCurrentScreen(currentTree.contentBounds)
+                val reFound = currentTree.nodes.firstOrNull {
+                    it.visible && it.enabled && it.label().equals(target.label(), ignoreCase = true) && it.className == target.className
+                }
+                if (reFound == null) {
+                    addProblem(problems, "Small web element moved out of the accessibility tree after zoom.")
+                    break
+                }
+                target = reFound
+                val newBox = TapPolicy.Box(target.bounds.left, target.bounds.top, target.bounds.right, target.bounds.bottom)
+                if (newBox.area <= prevArea) {
+                    addProblem(problems, "Page did not zoom larger; tapping exact element center.")
+                    break
+                }
+                targetBox = newBox
+            }
+        }
+
+        val obstacleBoxes = buildClickableObstacles(currentTree, target)
+        val firstPoint = TapPolicy.pickTapPoint(targetBox, visibleScreen, obstacleBoxes, avoidPoint = null)
+            ?: TapPolicy.Pt(target.centerX, target.centerY)
+        val isSideEffect = TapPolicy.isSideEffectTarget(
+            label = target.label(),
+            desc = target.desc,
+            viewId = target.viewId,
+            actionType = action.type,
+            isToggleable = target.toNodeInfo().isToggleable()
+        )
+
+        // Attempt 1: prefer ACTION_CLICK when supported on verified node; otherwise exact visible-center gesture.
+        val beforeSnap = currentTree.toVerifySnapshot()
+        val beforeTargetInfo = target.toNodeInfo()
+        var usedNodeClick = false
+        var blockedLabel: String? = null
+        val dispatchedFirst = if (ax.supportsActionClick(target)) {
+            usedNodeClick = true
+            val clicked = ax.clickNode(target) { blockedLabel = it }
+            if (blockedLabel != null) return ActionExecutionResult("safety_blocked:$blockedLabel")
+            if (clicked) true else {
+                usedNodeClick = false
+                g.tapPixels(firstPoint.x, firstPoint.y)
+            }
+        } else {
+            g.tapPixels(firstPoint.x, firstPoint.y)
+        }
+        val firstMethod = if (usedNodeClick) "node_click" else "gesture"
+        if (!dispatchedFirst) {
+            logTapVerify(step, target.label(), firstMethod, firstPoint, targetBox, TapPolicy.VerifyResult.UNVERIFIABLE, 0, "tap_failed:dispatch_rejected")
+            return ActionExecutionResult("tap_failed:dispatch_rejected", TapPolicy.VerifyResult.UNVERIFIABLE)
+        }
+
+        val firstVerify = verifyTapEffect(beforeSnap, beforeTargetInfo)
+        if (firstVerify == TapPolicy.VerifyResult.CHANGED) {
+            logTapVerify(step, target.label(), firstMethod, firstPoint, targetBox, firstVerify, 0, "ok:$firstMethod")
+            return ActionExecutionResult("ok:$firstMethod", firstVerify)
+        }
+        if (firstVerify == TapPolicy.VerifyResult.LOADING) {
+            logTapVerify(step, target.label(), firstMethod, firstPoint, targetBox, firstVerify, 0, "tap_loading_timeout:$firstMethod")
+            return ActionExecutionResult("tap_loading_timeout:$firstMethod", firstVerify)
+        }
+        if (firstVerify == TapPolicy.VerifyResult.UNVERIFIABLE) {
+            logTapVerify(step, target.label(), firstMethod, firstPoint, targetBox, firstVerify, 0, "tap_unverified:$firstMethod")
+            return ActionExecutionResult("tap_unverified:$firstMethod", firstVerify)
+        }
+        if (isSideEffect) {
+            logTapVerify(step, target.label(), firstMethod, firstPoint, targetBox, firstVerify, 0, "tap_unverified:side_effect_no_retry")
+            return ActionExecutionResult("tap_unverified:side_effect_no_retry", TapPolicy.VerifyResult.UNVERIFIABLE)
+        }
+
+        // Single retry on UNCHANGED non-side-effect tap using a different safe interior point.
+        if (!TapPolicy.decideRetry(firstVerify, isSideEffect, retryCount = 0)) {
+            logTapVerify(step, target.label(), firstMethod, firstPoint, targetBox, firstVerify, 0, "tap_unchanged:no_retry")
+            return ActionExecutionResult("tap_unchanged:no_retry", firstVerify)
+        }
+
+        val retryTree = ax.dumpTreeSummary()
+        val retryVal = TapPolicy.validateTargetBeforeTap(
+            expected = target.toNodeInfo(),
+            liveNodes = retryTree.nodes.map { it.toNodeInfo() },
+            actionIndex = target.index,
+            hasWebView = retryTree.hasWebView
+        )
+        if (retryVal !is TapPolicy.TargetValidation.Valid) {
+            logTapVerify(step, target.label(), firstMethod, firstPoint, targetBox, firstVerify, 0, "target_unverified:retry_${(retryVal as TapPolicy.TargetValidation.Rejected).reason}")
+            return ActionExecutionResult("target_unverified:retry_${retryVal.reason}", TapPolicy.VerifyResult.UNVERIFIABLE)
+        }
+
+        val retryTarget = retryTree.nodes.firstOrNull {
+            it.index == retryVal.node.index && it.bounds.left == retryVal.node.bounds.left && it.bounds.top == retryVal.node.bounds.top
+        } ?: return ActionExecutionResult("target_unverified:retry_missing", TapPolicy.VerifyResult.UNVERIFIABLE)
+
+        val retrySafety = AgentSafety.classifyAction(
+            action = action,
+            currentPackage = retryTree.currentPackage,
+            targetNodeText = retryTree.collectSafetyLabelsAt(retryTarget, retryTarget.centerX, retryTarget.centerY, screen.width().toLong() * screen.height().toLong()),
+            targetNodeDesc = retryTarget.desc
+        )
+        if (retrySafety != null) {
+            if (retrySafety.hardBlock) return ActionExecutionResult("safety_blocked:${retryTarget.label().take(40)}")
+            logTapVerify(step, retryTarget.label(), "none", firstPoint, targetBox, firstVerify, 1, "tap_blocked:retry_requires_approval")
+            return ActionExecutionResult("tap_blocked:retry_requires_approval", TapPolicy.VerifyResult.UNVERIFIABLE)
+        }
+
+        val retryVisScreen = screenBoxForCurrentScreen(retryTree.contentBounds)
+        val retryBox = TapPolicy.Box(retryTarget.bounds.left, retryTarget.bounds.top, retryTarget.bounds.right, retryTarget.bounds.bottom)
+        val retryObstacles = buildClickableObstacles(retryTree, retryTarget)
+        val retryPt = TapPolicy.pickTapPoint(retryBox, retryVisScreen, retryObstacles, avoidPoint = firstPoint)
+            ?: return ActionExecutionResult("tap_failed:no_retry_point", TapPolicy.VerifyResult.UNCHANGED)
+
+        // Count attempt 1 + retry as 2 executions in Update 1 loop guard so a 3rd tap is impossible.
+        val retryLoop = loopGuard.checkAndRecord(initialTree.treeHash, action, target, retryPt.x to retryPt.y)
+        if (retryLoop is AgentLoopGuard.CheckResult.Block) {
+            blockedTapKeys.add(blockKey)
+            logTapVerify(step, retryTarget.label(), "gesture", retryPt, retryBox, firstVerify, 1, "tap_blocked:loop_guard")
+            return ActionExecutionResult("tap_blocked:loop_guard", TapPolicy.VerifyResult.UNCHANGED)
+        }
+
+        val retryBeforeSnap = retryTree.toVerifySnapshot()
+        val retryDispatched = g.tapPixels(retryPt.x, retryPt.y)
+        if (!retryDispatched) {
+            blockedTapKeys.add(blockKey)
+            logTapVerify(step, retryTarget.label(), "gesture", retryPt, retryBox, TapPolicy.VerifyResult.UNVERIFIABLE, 1, "tap_failed:retry_dispatch_rejected")
+            return ActionExecutionResult("tap_failed:retry_dispatch_rejected", TapPolicy.VerifyResult.UNVERIFIABLE)
+        }
+
+        val retryVerify = verifyTapEffect(retryBeforeSnap, retryTarget.toNodeInfo())
+        if (retryVerify == TapPolicy.VerifyResult.CHANGED) {
+            logTapVerify(step, retryTarget.label(), "gesture", retryPt, retryBox, retryVerify, 1, "ok:gesture_retry")
+            return ActionExecutionResult("ok:gesture_retry", retryVerify)
+        }
+        if (retryVerify == TapPolicy.VerifyResult.LOADING) {
+            logTapVerify(step, retryTarget.label(), "gesture", retryPt, retryBox, retryVerify, 1, "tap_loading_timeout:gesture_retry")
+            return ActionExecutionResult("tap_loading_timeout:gesture_retry", retryVerify)
+        }
+        if (retryVerify == TapPolicy.VerifyResult.UNVERIFIABLE) {
+            logTapVerify(step, retryTarget.label(), "gesture", retryPt, retryBox, retryVerify, 1, "tap_unverified:gesture_retry")
+            return ActionExecutionResult("tap_unverified:gesture_retry", retryVerify)
+        }
+
+        blockedTapKeys.add(blockKey)
+        logTapVerify(step, retryTarget.label(), "gesture", retryPt, retryBox, retryVerify, 1, "tap_unchanged:failed_after_retry")
+        return ActionExecutionResult("tap_unchanged:failed_after_retry", retryVerify)
+    }
+
+    private fun screenBoxForWindow(windowBounds: Rect?): TapPolicy.Box {
+        val full = TapPolicy.Box(screen.left, screen.top, screen.right, screen.bottom)
+        if (windowBounds == null || windowBounds.width() <= 0 || windowBounds.height() <= 0) return full
+        return full.intersect(TapPolicy.Box(windowBounds.left, windowBounds.top, windowBounds.right, windowBounds.bottom)) ?: full
+    }
+
+    private fun screenBoxForCurrentScreen(windowBounds: Rect?): TapPolicy.Box = screenBoxForWindow(windowBounds)
+
+    private fun buildClickableObstacles(
+        tree: PrnvWindows.TreeSnapshot,
+        target: PrnvWindows.NodeSnapshot
+    ): List<TapPolicy.Box> {
+        val tArea = (target.bounds.width().toLong() * target.bounds.height().toLong()).coerceAtLeast(1L)
+        return tree.nodes
+            .filter { n ->
+                n !== target &&
+                    n.index != target.index &&
+                    n.visible &&
+                    n.clickable &&
+                    n.bounds.width() > 0 &&
+                    n.bounds.height() > 0 &&
+                    (n.bounds.width().toLong() * n.bounds.height().toLong()) < tArea
+            }
+            .map { TapPolicy.Box(it.bounds.left, it.bounds.top, it.bounds.right, it.bounds.bottom) }
+    }
+
+    private suspend fun verifyTapEffect(
+        before: TapPolicy.VerifySnapshot,
+        targetBefore: TapPolicy.NodeInfo
+    ): TapPolicy.VerifyResult {
+        var elapsed = 0L
+        var sawLoading = false
+        var lastResult = TapPolicy.VerifyResult.UNCHANGED
+        delay(AgentConstants.TAP_VERIFY_SETTLE_MS)
+        elapsed += AgentConstants.TAP_VERIFY_SETTLE_MS
+        while (true) {
+            val afterTree = ax.dumpTreeSummary()
+            val afterSnap = afterTree.toVerifySnapshot()
+            val targetAfter = afterSnap.nodes.firstOrNull {
+                it.index == targetBefore.index && it.className == targetBefore.className
+            } ?: afterSnap.nodes.firstOrNull {
+                targetBefore.label().isNotBlank() &&
+                    it.label().equals(targetBefore.label(), ignoreCase = true) &&
+                    it.className == targetBefore.className
+            }
+            lastResult = TapPolicy.classifyTapEffect(before, afterSnap, targetBefore, targetAfter)
+            when (lastResult) {
+                TapPolicy.VerifyResult.CHANGED -> return TapPolicy.VerifyResult.CHANGED
+                TapPolicy.VerifyResult.UNVERIFIABLE -> return TapPolicy.VerifyResult.UNVERIFIABLE
+                TapPolicy.VerifyResult.LOADING -> {
+                    sawLoading = true
+                    if (elapsed >= AgentConstants.TAP_LOADING_POLL_MAX_MS) {
+                        return TapPolicy.VerifyResult.LOADING
+                    }
+                    delay(AgentConstants.TAP_LOADING_POLL_INTERVAL_MS)
+                    elapsed += AgentConstants.TAP_LOADING_POLL_INTERVAL_MS
+                }
+                TapPolicy.VerifyResult.UNCHANGED -> {
+                    val limit = if (sawLoading) AgentConstants.TAP_LOADING_POLL_MAX_MS else AgentConstants.TAP_TREE_POLL_MAX_MS
+                    if (elapsed >= limit) return TapPolicy.VerifyResult.UNCHANGED
+                    delay(AgentConstants.TAP_TREE_POLL_INTERVAL_MS)
+                    elapsed += AgentConstants.TAP_TREE_POLL_INTERVAL_MS
+                }
+            }
+        }
+    }
+
+    private fun logTapVerify(
+        step: Int,
+        label: String,
+        method: String,
+        pt: TapPolicy.Pt?,
+        bounds: TapPolicy.Box?,
+        verify: TapPolicy.VerifyResult,
+        retry: Int,
+        result: String
+    ) {
+        val safeLabel = TapPolicy.redactLabelForLog(label)
+        val xy = pt?.let { "${it.x},${it.y}" } ?: "none"
+        val b = bounds?.toCompactString() ?: "none"
+        val msg = "step=$step label=\"$safeLabel\" method=$method xy=$xy bounds=$b changed=${verify.logToken} retry=$retry result=$result"
+        Log.i(AgentConstants.LOG_TAG, "tap_verify $msg")
+        VoiceDebugLog.event("tap_verify", msg)
     }
 
     private suspend fun executeSendWithVerification(
