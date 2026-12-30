@@ -33,7 +33,8 @@ class ScopeAuditRunner(
         val plan: ExecutionPlan,
         val report: AuditReport,
         val resumeState: AuditResumeState?,
-        val checklistState: SessionChecklistUiState
+        val checklistState: SessionChecklistUiState,
+        val heldMajorModules: List<String> = emptyList()
     )
 
     fun plan(
@@ -104,7 +105,12 @@ class ScopeAuditRunner(
         stopFlag: AtomicBoolean = AtomicBoolean(false),
         onCheckpoint: (AuditResumeState) -> Unit = {},
         onMorningQueueAdd: (MorningQueueItem) -> Unit = {},
-        moduleStuckOverride: ((PlanEntry) -> CheckResult)? = null
+        moduleStuckOverride: ((PlanEntry) -> CheckResult)? = null,
+        preRequestGuard: (() -> String?)? = null,
+        waitReasonProvider: (() -> String?)? = null,
+        onRequestReserved: ((Int) -> Unit)? = null,
+        waitPollMs: Long = 1_000L,
+        majorEvaluator: ((PlanEntry, ExecutionPlan, ProgramProfile) -> MajorDecisionResult)? = null
     ): RunResult {
         val extraHosts = if (profile.shopifyModeEnabled && shopifyCreds != null && shopifyCreds.ownTestStoreConfirmed) {
             buildSet {
@@ -160,6 +166,7 @@ class ScopeAuditRunner(
             val now = clock.nowMs()
             activeDetectors.values.forEach { d -> if (waiting) d.beginWait(now) else d.endWait(now) }
         }
+        var buildCheckpointRef: ((String) -> AuditResumeState)? = null
         val httpClient = ScopeAuditedHttpClient(
             scopeGate = gate,
             profile = profile,
@@ -168,7 +175,16 @@ class ScopeAuditRunner(
             extraSecretsProvider = { secrets },
             stopFlag = stopFlag,
             nightEnvelope = validatedEnvelope,
-            waitObserver = waitObserver
+            waitObserver = waitObserver,
+            preRequestGuard = preRequestGuard,
+            waitReasonProvider = waitReasonProvider,
+            onRequestReserved = { reserved ->
+                onRequestReserved?.invoke(reserved)
+                buildCheckpointRef?.invoke("")?.let { cp ->
+                    onCheckpoint(cp.copy(requestsUsed = maxOf(cp.requestsUsed, reserved)))
+                }
+            },
+            waitPollMs = waitPollMs
         )
         if (resumeValid != null) {
             // Preserve budget used and rate-limit state across resume — never reset budget!
@@ -215,6 +231,8 @@ class ScopeAuditRunner(
                 budgetLimit = effectiveBudgetLimit
             )
         }
+        buildCheckpointRef = ::buildCheckpoint
+        val heldMajorModules = mutableListOf<String>()
 
         fun queueMorningItem(entry: PlanEntry, reason: String) {
             onMorningQueueAdd(
@@ -273,6 +291,11 @@ class ScopeAuditRunner(
                     haltedReason = "Scope check blocked before ${entry.module}: ${scopeCheck.reason}"
                     break
                 }
+                val guardReason = preRequestGuard?.invoke()
+                if (guardReason != null) {
+                    haltedReason = guardReason
+                    break
+                }
                 val tier = PermissionTierClassifier.classify(entry.module, entry.kind)
                 if (runMode == RunMode.NIGHT_ENVELOPE) {
                     when (tier) {
@@ -280,15 +303,60 @@ class ScopeAuditRunner(
                             approvalGate.approve(executionPlan, entry)
                         }
                         PermissionTier.MAJOR -> {
-                            val bd = boss.evaluateMajor(entry, profile.programName, executionPlan.planDigest)
-                            if (bd == BossDecision.ALLOW) {
-                                approvalGate.approve(executionPlan, entry)
+                            if (majorEvaluator != null) {
+                                val res = majorEvaluator.invoke(entry, executionPlan, profile)
+                                when (res.kind) {
+                                    MajorDecisionKind.APPROVE -> {
+                                        // Recheck stop, guard, scope, envelope, time, and budget AFTER boss reply.
+                                        if (stopFlag.get()) {
+                                            haltedReason = "Stopped by user."
+                                            break
+                                        }
+                                        val postGuard = preRequestGuard?.invoke()
+                                        if (postGuard != null) {
+                                            haltedReason = postGuard
+                                            break
+                                        }
+                                        val reScope = gate.checkUrl(profile.targetUrl)
+                                        if (reScope is ScopeGate.Decision.Blocked) {
+                                            val why = "Scope recheck blocked after boss approval: ${reScope.reason}"
+                                            recordSkipped(entry, why)
+                                            onCheckpoint(buildCheckpoint(haltedReason))
+                                            continue
+                                        }
+                                        val reEnv = NightEnvelopeValidator.validate(
+                                            validatedEnvelope, profile, clock.nowMs(), httpClient.requestsSentCount()
+                                        )
+                                        if (reEnv is NightEnvelopeValidator.ValidationResult.Invalid) {
+                                            haltedReason = "Night Envelope blocked after boss reply: ${reEnv.reason}"
+                                            break
+                                        }
+                                        approvalGate.approve(executionPlan, entry)
+                                    }
+                                    MajorDecisionKind.DENY_FINAL -> {
+                                        val why = "Queued for morning review (MAJOR denied by boss: ${res.reason})."
+                                        queueMorningItem(entry, why)
+                                        recordSkipped(entry, why)
+                                        onCheckpoint(buildCheckpoint(haltedReason))
+                                        continue
+                                    }
+                                    MajorDecisionKind.UNAVAILABLE -> {
+                                        // Hold MAJOR action without denying or burning it; continue NORMAL work!
+                                        heldMajorModules.add(entry.module)
+                                        continue
+                                    }
+                                }
                             } else {
-                                val why = "Queued for morning review (MAJOR tier denied by default Boss)."
-                                queueMorningItem(entry, why)
-                                recordSkipped(entry, why)
-                                onCheckpoint(buildCheckpoint(haltedReason))
-                                continue
+                                val bd = boss.evaluateMajor(entry, profile.programName, executionPlan.planDigest)
+                                if (bd == BossDecision.ALLOW) {
+                                    approvalGate.approve(executionPlan, entry)
+                                } else {
+                                    val why = "Queued for morning review (MAJOR tier denied by default Boss)."
+                                    queueMorningItem(entry, why)
+                                    recordSkipped(entry, why)
+                                    onCheckpoint(buildCheckpoint(haltedReason))
+                                    continue
+                                }
                             }
                         }
                         PermissionTier.CRITICAL -> {
@@ -455,7 +523,7 @@ class ScopeAuditRunner(
         val totalActionable = executionPlan.entries.count { it.kind != AuditModuleKind.MANUAL_CHECKLIST_ONLY }
         val isIncomplete = totalActionable > 0 &&
             (completed.size + skippedModules.size) < totalActionable &&
-            haltedReason.isNotBlank() &&
+            (haltedReason.isNotBlank() || heldMajorModules.isNotEmpty()) &&
             !haltedReason.contains("customer PII", ignoreCase = true)
         val totalReqs = httpClient.requestsSentCount()
 
@@ -483,7 +551,7 @@ class ScopeAuditRunner(
             executionPlan, completed, activeModule = null, haltedNotice = report.haltedReason, resumable = isIncomplete
         )
         onProgress(finalChecklist)
-        return RunResult(executionPlan, report, resumeState, finalChecklist)
+        return RunResult(executionPlan, report, resumeState, finalChecklist, heldMajorModules.toList())
     }
 
     private sealed class ModuleExecOutcome {

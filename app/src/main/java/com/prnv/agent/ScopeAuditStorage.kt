@@ -123,7 +123,55 @@ class ScopeAuditStorage(context: Context) {
             // Any profile change immediately cancels any active Night Envelope.
             cancelNightEnvelope()
         }
+        if (saved && profile.programName.isNotBlank()) {
+            saveProfileToLibrary(profile.copy(profileVersion = newVersion))
+        }
         return saved
+    }
+
+    /** Returns all saved program profiles for Night Duty queue selection (auto-seeds current profile). */
+    @Synchronized
+    fun loadSavedProfiles(): List<ProgramProfile> {
+        val raw = profilePrefs.getString(KEY_PROFILES_LIST_JSON, null)
+        val parsed = if (!raw.isNullOrBlank()) {
+            runCatching {
+                val arr = JSONArray(raw)
+                (0 until arr.length()).mapNotNull { i ->
+                    arr.optJSONObject(i)?.let { com.prnv.agent.core.audit.NightDutyCodec.decodeProfile(it) }
+                }
+            }.getOrDefault(emptyList())
+        } else {
+            emptyList()
+        }
+        if (parsed.isNotEmpty()) return parsed
+        val single = loadProfile()
+        return if (single.programName.isNotBlank() || single.targetUrl.isNotBlank()) listOf(single) else emptyList()
+    }
+
+    @Synchronized
+    fun saveProfileToLibrary(profile: ProgramProfile): Boolean {
+        val nameKey = profile.programName.trim().lowercase()
+        if (nameKey.isEmpty()) return false
+        val list = loadSavedProfiles().toMutableList()
+        val idx = list.indexOfFirst { it.programName.trim().lowercase() == nameKey }
+        if (idx >= 0) {
+            val prev = list[idx]
+            val changed = prev.copy(profileVersion = 1).profileDigest() != profile.copy(profileVersion = 1).profileDigest()
+            val ver = if (changed) maxOf(prev.profileVersion + 1, profile.profileVersion) else maxOf(prev.profileVersion, profile.profileVersion)
+            list[idx] = profile.copy(profileVersion = ver)
+        } else {
+            list.add(profile)
+        }
+        val arr = JSONArray(list.take(30).map { com.prnv.agent.core.audit.NightDutyCodec.encodeProfile(it) })
+        return profilePrefs.edit().putString(KEY_PROFILES_LIST_JSON, arr.toString()).commit()
+    }
+
+    @Synchronized
+    fun deleteProfileFromLibrary(programName: String): Boolean {
+        val key = programName.trim().lowercase()
+        val next = loadSavedProfiles().filterNot { it.programName.trim().lowercase() == key }
+        val arr = JSONArray(next.map { com.prnv.agent.core.audit.NightDutyCodec.encodeProfile(it) })
+        return profilePrefs.edit().putString(KEY_PROFILES_LIST_JSON, arr.toString()).commit()
     }
 
     /** Loads Shopify test credentials encrypted under its own Keystore alias (never API Vault). */
@@ -466,6 +514,7 @@ class ScopeAuditStorage(context: Context) {
         private const val REPORTS_DIR_NAME = "scope_audit_reports"
         private const val CHECKPOINT_FILE_NAME = "scope_audit_checkpoint.json"
         private const val KEY_PROFILE_JSON = "profile_v1"
+        private const val KEY_PROFILES_LIST_JSON = "profiles_list_v1"
         private const val KEY_SHOPIFY_CIPHER = "shopify_creds_cipher_v1"
         private const val KEY_RESUME_JSON = "resume_v1"
         private const val KEY_ENVELOPE_JSON = "envelope_v1"

@@ -94,7 +94,7 @@ internal class ScopeAuditView(
     private var latestReport: AuditReport? = null
     private val apexFlagsByPattern = LinkedHashMap<String, Boolean>()
 
-    private enum class Tab { PROFILE, RUN, REPORTS }
+    private enum class Tab { PROFILE, RUN, REPORTS, NIGHT }
 
     // Profile fields
     private val programInput = inputField(context.getString(R.string.audit_program_hint))
@@ -175,6 +175,7 @@ internal class ScopeAuditView(
     private val profileSection = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
     private val runSection = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
     private val reportsSection = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
+    private val nightDutyView = NightDutyView(context, storage)
     private val planBox = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
     private val envelopeStatusLabel = TextView(context).apply {
         textSize = 12f
@@ -197,6 +198,7 @@ internal class ScopeAuditView(
     private lateinit var tabProfileBtn: TextView
     private lateinit var tabRunBtn: TextView
     private lateinit var tabReportsBtn: TextView
+    private lateinit var tabNightBtn: TextView
 
     private val topBar = LinearLayout(context).apply {
         orientation = LinearLayout.HORIZONTAL
@@ -252,6 +254,7 @@ internal class ScopeAuditView(
         bodyContainer.addView(profileSection)
         bodyContainer.addView(runSection)
         bodyContainer.addView(reportsSection)
+        bodyContainer.addView(nightDutyView)
         scrollView.addView(bodyContainer, FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
         addView(scrollView, LayoutParams(MATCH_PARENT, 0, 1f))
 
@@ -270,9 +273,14 @@ internal class ScopeAuditView(
             refreshReportsList()
             selectTab(Tab.REPORTS)
         }
-        bar.addView(tabProfileBtn, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginEnd = context.dp(6) })
-        bar.addView(tabRunBtn, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginEnd = context.dp(6) })
-        bar.addView(tabReportsBtn, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+        tabNightBtn = chipButton(context.getString(R.string.audit_tab_night), textPrimary) {
+            nightDutyView.refresh()
+            selectTab(Tab.NIGHT)
+        }
+        bar.addView(tabProfileBtn, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginEnd = context.dp(4) })
+        bar.addView(tabRunBtn, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginEnd = context.dp(4) })
+        bar.addView(tabReportsBtn, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginEnd = context.dp(4) })
+        bar.addView(tabNightBtn, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
         bodyContainer.addView(bar, 0)
     }
 
@@ -281,6 +289,7 @@ internal class ScopeAuditView(
         profileSection.visibility = if (tab == Tab.PROFILE) View.VISIBLE else View.GONE
         runSection.visibility = if (tab == Tab.RUN) View.VISIBLE else View.GONE
         reportsSection.visibility = if (tab == Tab.REPORTS) View.VISIBLE else View.GONE
+        nightDutyView.visibility = if (tab == Tab.NIGHT) View.VISIBLE else View.GONE
 
         fun styleTab(btn: TextView, selected: Boolean) {
             btn.background = roundedBox(if (selected) 0x330A84FF else 0xFF202026.toInt(), 16f, if (selected) accentBlue else borderColor)
@@ -289,6 +298,7 @@ internal class ScopeAuditView(
         styleTab(tabProfileBtn, tab == Tab.PROFILE)
         styleTab(tabRunBtn, tab == Tab.RUN)
         styleTab(tabReportsBtn, tab == Tab.REPORTS)
+        styleTab(tabNightBtn, tab == Tab.NIGHT)
     }
 
     private fun buildProfileSection() {

@@ -303,7 +303,11 @@ class ScopeAuditedHttpClient(
     private val extraSecretsProvider: () -> List<String> = { emptyList() },
     private val stopFlag: AtomicBoolean = AtomicBoolean(false),
     private val nightEnvelope: NightEnvelope? = null,
-    private val waitObserver: ((Boolean) -> Unit)? = null
+    private val waitObserver: ((Boolean) -> Unit)? = null,
+    private val preRequestGuard: (() -> String?)? = null,
+    private val waitReasonProvider: (() -> String?)? = null,
+    private val onRequestReserved: ((Int) -> Unit)? = null,
+    private val waitPollMs: Long = 1_000L
 ) {
     private data class CacheKey(
         val method: String,
@@ -775,7 +779,38 @@ class ScopeAuditedHttpClient(
                 if (isCancelled(cancelFlag)) {
                     return PaceResult.Denied("Request cancelled.", isBudgetOrEnvelope = false)
                 }
+                val hardBlock = preRequestGuard?.invoke()
+                if (hardBlock != null) {
+                    return PaceResult.Denied(hardBlock, isBudgetOrEnvelope = true)
+                }
+                // Check window/budget before waiting on external pause (network/battery) so waits ALWAYS end at endTimeMs.
+                synchronized(rateLock) {
+                    val nowCheck = clock.nowMs()
+                    if (nightEnvelope != null) {
+                        val envCheck = NightEnvelopeValidator.validate(nightEnvelope, profile, nowCheck, totalRequestsSent)
+                        if (envCheck is NightEnvelopeValidator.ValidationResult.Invalid) {
+                            return PaceResult.Denied(envCheck.reason, isBudgetOrEnvelope = true)
+                        }
+                    }
+                    if (totalRequestsSent >= maxBudget) {
+                        return PaceResult.Denied("Request budget reached ($maxBudget max requests per run).", isBudgetOrEnvelope = true)
+                    }
+                }
+                val pauseReason = waitReasonProvider?.invoke()
+                if (pauseReason != null) {
+                    if (!enteredWait) {
+                        enteredWait = true
+                        waitObserver?.invoke(true)
+                    }
+                    val poll = waitPollMs.coerceIn(50L, NightDutyConstants.NETWORK_RETRY_POLL_MS)
+                    val capped = if (nightEnvelope != null) {
+                        minOf(poll, (nightEnvelope.endTimeMs - clock.nowMs()).coerceAtLeast(0L))
+                    } else poll
+                    if (capped > 0L) clock.sleepMs(capped)
+                    continue
+                }
                 val sleepNeeded: Long
+                val reservedCount: Int
                 synchronized(rateLock) {
                     val now = clock.nowMs()
                     if (nightEnvelope != null) {
@@ -791,17 +826,33 @@ class ScopeAuditedHttpClient(
                     val earliest = maxOf(nextRateMs, backoffUntilMs)
                     if (now < earliest) {
                         sleepNeeded = earliest - now
+                        reservedCount = -1
                     } else {
                         lastRequestAtMs = now
                         totalRequestsSent++
-                        return PaceResult.Granted
+                        reservedCount = totalRequestsSent
+                        sleepNeeded = -1L
                     }
+                }
+                if (reservedCount > 0) {
+                    // Persist reserved request count BEFORE sending so crashes count in-flight requests as used.
+                    onRequestReserved?.invoke(reservedCount)
+                    return PaceResult.Granted
                 }
                 if (!enteredWait) {
                     enteredWait = true
                     waitObserver?.invoke(true)
                 }
-                clock.sleepMs(sleepNeeded)
+                val cappedSleep = if (nightEnvelope != null) {
+                    val leftToEnd = (nightEnvelope.endTimeMs - clock.nowMs()).coerceAtLeast(0L)
+                    if (leftToEnd == 0L) {
+                        return PaceResult.Denied("Night Envelope has expired (outside time window).", isBudgetOrEnvelope = true)
+                    }
+                    minOf(sleepNeeded, leftToEnd)
+                } else {
+                    sleepNeeded
+                }
+                clock.sleepMs(cappedSleep)
             }
         } finally {
             if (enteredWait) {

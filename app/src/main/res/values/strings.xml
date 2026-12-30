@@ -177,4 +177,10 @@
     <string name="audit_resume_run">Resume Paused Audit</string>
     <string name="audit_ai_advisory">Advisory AI Review (API Vault)</string>
     <string name="debug_log_copied">Copied %1$d debug log lines.</string>
+    <string name="audit_tab_night">Night Duty</string>
+    <string name="night_duty_channel">OLENTU Night Duty</string>
+    <string name="night_duty_title">Night Duty Queue</string>
+    <string name="night_duty_start">Start Night Duty</string>
+    <string name="night_duty_stop">Stop Night Duty</string>
+    <string name="night_duty_battery_guide">Battery Settings (Optional)</string>
 </resources>

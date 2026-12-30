@@ -17,7 +17,9 @@ import com.prnv.agent.R
  */
 class BootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
-        if (intent.action != Intent.ACTION_BOOT_COMPLETED) return
+        val action = intent.action
+        com.prnv.agent.night.NightDutyBootHelper.onSystemEvent(context, action)
+        if (action != Intent.ACTION_BOOT_COMPLETED) return
         val config = AgentConfig(context)
         if (!config.startOnBoot || !config.wakeWordEnabled) return
 

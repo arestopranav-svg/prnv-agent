@@ -48,9 +48,17 @@
         </service>
         <service android:name=".core.WakeWordService" android:exported="false"
             android:foregroundServiceType="microphone"/>
+        <service android:name=".night.NightDutyService" android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Runs a user-scheduled overnight read-only HTTP Scope Audit queue with a persistent Stop notification, bounded wake lock, and strict scope lock."/>
+        </service>
         <receiver android:name=".core.BootReceiver" android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.BOOT_COMPLETED"/>
+                <action android:name="android.intent.action.USER_UNLOCKED"/>
+                <action android:name="android.intent.action.TIME_SET"/>
+                <action android:name="android.intent.action.TIMEZONE_CHANGED"/>
             </intent-filter>
         </receiver>
         <service android:name=".core.PrnvWindows" android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE"
