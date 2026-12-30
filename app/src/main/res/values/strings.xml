@@ -183,4 +183,11 @@
     <string name="night_duty_start">Start Night Duty</string>
     <string name="night_duty_stop">Stop Night Duty</string>
     <string name="night_duty_battery_guide">Battery Settings (Optional)</string>
+    <string name="audit_tab_bridge">Bridge</string>
+    <string name="bridge_title">Linux Bridge (127.0.0.1)</string>
+    <string name="bridge_check_health">Check Status</string>
+    <string name="bridge_save_token">Save Token</string>
+    <string name="bridge_clear_token">Clear Token</string>
+    <string name="bridge_run_job">Run Bridge Check</string>
+    <string name="bridge_stop_job">Stop</string>
 </resources>

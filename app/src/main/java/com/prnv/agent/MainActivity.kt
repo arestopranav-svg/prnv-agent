@@ -191,6 +191,9 @@ class MainActivity : ComponentActivity() {
     private fun show(next: Page, rebuild: Boolean = false) {
         if (::page.isInitialized && page == next && !rebuild) return
         offerWidget = false
+        if (next != Page.SCOPE_AUDIT) {
+            setSecureWindow(false)
+        }
         page = next
         val intro = (current as? WelcomeView)?.takeIf {
             next == Page.ACCESS && it.width > 0 && ValueAnimator.areAnimatorsEnabled()
@@ -282,7 +285,8 @@ class MainActivity : ComponentActivity() {
                 aiGateway = scopeAuditAi,
                 uiScope = uiScope,
                 onChecklistUpdate = { state -> PrnvForeground.publishExternalChecklist(state) },
-                onBack = { show(Page.HOME) }
+                onBack = { show(Page.HOME) },
+                onBridgeSecureChanged = ::setSecureWindow
             )
         }
         if (next == Page.HOME || next == Page.API_KEYS || next == Page.SCOPE_AUDIT) {
@@ -890,6 +894,14 @@ class MainActivity : ComponentActivity() {
         speaker.release()
         uiScope.cancel()
         super.onDestroy()
+    }
+
+    private fun setSecureWindow(enabled: Boolean) {
+        if (enabled) {
+            window.addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
+        } else {
+            window.clearFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
+        }
     }
 
     companion object {

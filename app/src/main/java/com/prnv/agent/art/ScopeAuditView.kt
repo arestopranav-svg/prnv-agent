@@ -70,7 +70,8 @@ internal class ScopeAuditView(
     private val aiGateway: ScopeAuditAiGateway,
     private val uiScope: CoroutineScope,
     private val onChecklistUpdate: (com.prnv.agent.core.SessionChecklistUiState) -> Unit,
-    private val onBack: () -> Unit
+    private val onBack: () -> Unit,
+    private val onBridgeSecureChanged: (Boolean) -> Unit = {}
 ) : LinearLayout(context) {
 
     private val bgColor = 0xFF0A0A0D.toInt()
@@ -94,7 +95,7 @@ internal class ScopeAuditView(
     private var latestReport: AuditReport? = null
     private val apexFlagsByPattern = LinkedHashMap<String, Boolean>()
 
-    private enum class Tab { PROFILE, RUN, REPORTS, NIGHT }
+    private enum class Tab { PROFILE, RUN, REPORTS, NIGHT, BRIDGE }
 
     // Profile fields
     private val programInput = inputField(context.getString(R.string.audit_program_hint))
@@ -176,6 +177,7 @@ internal class ScopeAuditView(
     private val runSection = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
     private val reportsSection = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
     private val nightDutyView = NightDutyView(context, storage)
+    private val linuxBridgeView = LinuxBridgeView(context, storage, uiScope)
     private val planBox = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
     private val envelopeStatusLabel = TextView(context).apply {
         textSize = 12f
@@ -199,6 +201,7 @@ internal class ScopeAuditView(
     private lateinit var tabRunBtn: TextView
     private lateinit var tabReportsBtn: TextView
     private lateinit var tabNightBtn: TextView
+    private lateinit var tabBridgeBtn: TextView
 
     private val topBar = LinearLayout(context).apply {
         orientation = LinearLayout.HORIZONTAL
@@ -255,11 +258,18 @@ internal class ScopeAuditView(
         bodyContainer.addView(runSection)
         bodyContainer.addView(reportsSection)
         bodyContainer.addView(nightDutyView)
+        bodyContainer.addView(linuxBridgeView)
         scrollView.addView(bodyContainer, FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
         addView(scrollView, LayoutParams(MATCH_PARENT, 0, 1f))
 
         loadFromStorage()
         selectTab(Tab.PROFILE)
+    }
+
+    override fun onDetachedFromWindow() {
+        com.prnv.agent.core.audit.BridgePrivacyGuard.setBridgeSetupVisible(false)
+        onBridgeSecureChanged(false)
+        super.onDetachedFromWindow()
     }
 
     private fun buildTabs() {
@@ -277,11 +287,21 @@ internal class ScopeAuditView(
             nightDutyView.refresh()
             selectTab(Tab.NIGHT)
         }
-        bar.addView(tabProfileBtn, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginEnd = context.dp(4) })
-        bar.addView(tabRunBtn, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginEnd = context.dp(4) })
-        bar.addView(tabReportsBtn, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginEnd = context.dp(4) })
-        bar.addView(tabNightBtn, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
-        bodyContainer.addView(bar, 0)
+        tabBridgeBtn = chipButton(context.getString(R.string.audit_tab_bridge), textPrimary) {
+            linuxBridgeView.refresh()
+            selectTab(Tab.BRIDGE)
+        }
+        listOf(tabProfileBtn, tabRunBtn, tabReportsBtn, tabNightBtn, tabBridgeBtn).forEachIndexed { idx, btn ->
+            btn.setPadding(context.dp(12), 0, context.dp(12), 0)
+            bar.addView(btn, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply {
+                if (idx < 4) marginEnd = context.dp(6)
+            })
+        }
+        val strip = android.widget.HorizontalScrollView(context).apply {
+            isHorizontalScrollBarEnabled = false
+            addView(bar, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
+        }
+        bodyContainer.addView(strip, 0)
     }
 
     private fun selectTab(tab: Tab) {
@@ -290,6 +310,11 @@ internal class ScopeAuditView(
         runSection.visibility = if (tab == Tab.RUN) View.VISIBLE else View.GONE
         reportsSection.visibility = if (tab == Tab.REPORTS) View.VISIBLE else View.GONE
         nightDutyView.visibility = if (tab == Tab.NIGHT) View.VISIBLE else View.GONE
+        linuxBridgeView.visibility = if (tab == Tab.BRIDGE) View.VISIBLE else View.GONE
+
+        val bridgeVisible = tab == Tab.BRIDGE
+        com.prnv.agent.core.audit.BridgePrivacyGuard.setBridgeSetupVisible(bridgeVisible)
+        onBridgeSecureChanged(bridgeVisible)
 
         fun styleTab(btn: TextView, selected: Boolean) {
             btn.background = roundedBox(if (selected) 0x330A84FF else 0xFF202026.toInt(), 16f, if (selected) accentBlue else borderColor)
@@ -299,6 +324,7 @@ internal class ScopeAuditView(
         styleTab(tabRunBtn, tab == Tab.RUN)
         styleTab(tabReportsBtn, tab == Tab.REPORTS)
         styleTab(tabNightBtn, tab == Tab.NIGHT)
+        styleTab(tabBridgeBtn, tab == Tab.BRIDGE)
     }
 
     private fun buildProfileSection() {

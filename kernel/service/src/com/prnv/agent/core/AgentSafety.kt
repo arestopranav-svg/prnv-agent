@@ -1,6 +1,7 @@
 package com.prnv.agent.core
 
 import android.view.accessibility.AccessibilityNodeInfo
+import com.prnv.agent.core.audit.BridgePrivacyGuard
 
 /**
  * Safety classifier for personal OLENTU use:
@@ -74,7 +75,10 @@ internal object AgentSafety {
         if (node.isPassword || PrnvEditor.sensitive(node.inputType)) return true
         return isSensitiveText(node.hintText) ||
             isSensitiveText(node.contentDescription) ||
-            isSensitiveText(node.viewIdResourceName)
+            isSensitiveText(node.viewIdResourceName) ||
+            BridgePrivacyGuard.isBridgeSensitiveLabel(node.hintText) ||
+            BridgePrivacyGuard.isBridgeSensitiveLabel(node.contentDescription) ||
+            BridgePrivacyGuard.isBridgeSensitiveLabel(node.viewIdResourceName)
     }
 
     /** Returns true when a button/node label is a payment, purchase, trial, subscribe, or remove action that must never be auto-tapped. */
@@ -442,6 +446,14 @@ internal object AgentSafety {
     fun classifyTerminalCommand(rawCommand: String): ConfirmationRequest? {
         val command = rawCommand.trim()
         if (command.isEmpty()) return null
+        if (BridgePrivacyGuard.isTokenSensitiveCommand(command)) {
+            return ConfirmationRequest(
+                risk = Risk.DELETE,
+                title = "Bridge token blocked",
+                body = "Refused to run a terminal command that references the Linux Bridge token or script.",
+                hardBlock = true
+            )
+        }
 
         val forkBomb = Regex(""":\s*\(\s*\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:""")
         if (forkBomb.containsMatchIn(command)) {

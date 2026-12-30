@@ -195,6 +195,10 @@ class PrnvWindows : AccessibilityService() {
         maxDim: Int,
         quality: Int
     ): Pair<ScreenshotOutcome, Boolean> = suspendCancellableCoroutine { cont ->
+        if (com.prnv.agent.core.audit.BridgePrivacyGuard.isBridgeSetupVisible()) {
+            cont.resume(ScreenshotOutcome.Error("Screenshots are blocked while the Linux Bridge setup screen is open.") to false)
+            return@suspendCancellableCoroutine
+        }
         if (!isScreenUnlocked()) {
             cont.resume(ScreenshotOutcome.Error("Screen is locked. Unlock your phone and try again.") to false)
             return@suspendCancellableCoroutine

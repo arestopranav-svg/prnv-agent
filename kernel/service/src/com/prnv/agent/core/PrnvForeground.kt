@@ -1946,6 +1946,11 @@ class PrnvForeground : Service() {
     ): String {
         val command = rawCommand
         if (command.isBlank()) return "terminal_failed:empty_command"
+        if (com.prnv.agent.core.audit.BridgePrivacyGuard.isTokenSensitiveCommand(command)) {
+            val msg = "Blocked terminal command referencing the Linux Bridge token or script."
+            addProblem(problems, msg)
+            return "terminal_failed:bridge_token_blocked"
+        }
 
         val clipText = if (pressEnter && !ax.isKeyboardVisible()) "$command\n" else command
         ax.setSensitiveClipboard(clipText)
