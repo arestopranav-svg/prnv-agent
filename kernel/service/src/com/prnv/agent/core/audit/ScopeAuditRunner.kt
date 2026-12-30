@@ -170,7 +170,10 @@ class ScopeAuditRunner(
                                     status = res.status,
                                     evidence = res.evidence,
                                     timestampMs = res.timestampMs,
-                                    category = "web"
+                                    category = "web",
+                                    severity = res.severity,
+                                    confidence = res.confidence,
+                                    falsePositiveNote = res.falsePositiveNote
                                 ),
                                 secrets
                             )
@@ -239,7 +242,8 @@ class ScopeAuditRunner(
             findings = cappedFindings,
             omittedTestsNotice = if (executionPlan.targetType == TargetType.SHOPIFY_STORE) {
                 ShopifyAuditEngine.omittedMutatingTests
-            } else emptyList()
+            } else emptyList(),
+            severityScore = AuditReportCodec.computeSeverityScore(cappedFindings)
         )
 
         val resumeState = if (isIncomplete) {
@@ -279,8 +283,35 @@ class ScopeAuditRunner(
     )
 }
 
-/** Redacted JSON and plain-text serialization for storage and explicit user-initiated export/share. */
+/** Redacted JSON, plain-text, diff, and HackerOne-style draft export for Scope-Audit reports. */
 object AuditReportCodec {
+
+    /** Weighted severity score across findings (higher means more urgent manual review). */
+    fun computeSeverityScore(findings: List<AuditFinding>): Int =
+        findings.sumOf { f ->
+            when {
+                f.status == CheckStatus.SUSPICIOUS -> f.severity.weight.coerceAtLeast(1)
+                f.status == CheckStatus.BASELINE && f.severity != FindingSeverity.INFO -> 1
+                else -> 0
+            }
+        }
+
+    /** Compares two reports for the same target to highlight new, resolved, and unchanged findings. */
+    fun diffReports(previous: AuditReport, current: AuditReport): AuditReportDiff {
+        fun keyOf(f: AuditFinding) = "${f.targetDomain.lowercase()}|${f.checkName.lowercase()}|${f.status.name}"
+        val prevMap = previous.findings.associateBy(::keyOf)
+        val currMap = current.findings.associateBy(::keyOf)
+        val newOnes = current.findings.filter { keyOf(it) !in prevMap }
+        val resolved = previous.findings.filter { keyOf(it) !in currMap }
+        val unchanged = current.findings.filter { keyOf(it) in prevMap }
+        return AuditReportDiff(
+            previousReportId = previous.reportId,
+            newFindings = newOnes,
+            resolvedFindings = resolved,
+            unchangedFindings = unchanged
+        )
+    }
+
     fun toJson(report: AuditReport, extraSecrets: List<String> = emptyList()): JSONObject {
         val safeFindings = report.findings.take(AuditConstants.MAX_FINDINGS_PER_REPORT).map {
             val f = ScopeAuditRedactor.sanitizeFinding(it, extraSecrets)
@@ -291,7 +322,11 @@ object AuditReportCodec {
                 .put("evidence", f.evidence)
                 .put("timestampMs", f.timestampMs)
                 .put("category", f.category)
+                .put("severity", f.severity.name)
+                .put("confidence", f.confidence.name)
+                .put("falsePositiveNote", f.falsePositiveNote)
         }
+        val score = if (report.severityScore > 0) report.severityScore else computeSeverityScore(report.findings)
         return JSONObject()
             .put("schemaVersion", report.schemaVersion)
             .put("reportId", report.reportId)
@@ -305,6 +340,7 @@ object AuditReportCodec {
             .put("totalRequestsSent", report.totalRequestsSent)
             .put("haltedReason", ScopeAuditRedactor.redact(report.haltedReason, extraSecrets, 240))
             .put("limitationsNotice", report.limitationsNotice)
+            .put("severityScore", score)
             .put("findings", JSONArray(safeFindings))
             .put("advisoryNotes", JSONArray(report.advisoryNotes.map { ScopeAuditRedactor.redact(it, extraSecrets, 600) }))
             .put("omittedTestsNotice", JSONArray(report.omittedTestsNotice))
@@ -321,13 +357,17 @@ object AuditReportCodec {
                 status = runCatching { CheckStatus.valueOf(f.optString("status")) }.getOrDefault(CheckStatus.INCONCLUSIVE),
                 evidence = f.optString("evidence"),
                 timestampMs = f.optLong("timestampMs", 0L),
-                category = f.optString("category", "web")
+                category = f.optString("category", "web"),
+                severity = runCatching { FindingSeverity.valueOf(f.optString("severity")) }.getOrDefault(FindingSeverity.INFO),
+                confidence = runCatching { ConfidenceLevel.valueOf(f.optString("confidence")) }.getOrDefault(ConfidenceLevel.MEDIUM),
+                falsePositiveNote = f.optString("falsePositiveNote", "")
             )
         }
         val notesArr = o.optJSONArray("advisoryNotes") ?: JSONArray()
         val notes = (0 until notesArr.length()).map { notesArr.optString(it) }.filter { it.isNotBlank() }
         val omitArr = o.optJSONArray("omittedTestsNotice") ?: JSONArray()
         val omitted = (0 until omitArr.length()).map { omitArr.optString(it) }.filter { it.isNotBlank() }
+        val score = o.optInt("severityScore", computeSeverityScore(findings))
         AuditReport(
             schemaVersion = o.optInt("schemaVersion", AuditConstants.REPORT_SCHEMA_VERSION),
             reportId = o.optString("reportId"),
@@ -343,17 +383,19 @@ object AuditReportCodec {
             findings = findings,
             advisoryNotes = notes,
             omittedTestsNotice = omitted,
-            limitationsNotice = o.optString("limitationsNotice", AuditConstants.CHROME_LIMITATION_NOTICE)
+            limitationsNotice = o.optString("limitationsNotice", AuditConstants.CHROME_LIMITATION_NOTICE),
+            severityScore = score
         )
     }.getOrNull()
 
     fun toPlainText(report: AuditReport, extraSecrets: List<String> = emptyList()): String = buildString {
+        val score = if (report.severityScore > 0) report.severityScore else computeSeverityScore(report.findings)
         appendLine("OLENTU Scope-Audit Report")
         appendLine("Program: ${ScopeAuditRedactor.redact(report.programName, extraSecrets, 80)}")
         appendLine("Target: ${ScopeAuditRedactor.redact(report.targetDomain, extraSecrets, 128)} (${report.targetType.name})")
         appendLine("Decision: ${report.decision}")
         appendLine("Automation: ${report.automationStatus.name} | Reward: ${report.rewardStatus.name}")
-        appendLine("Requests sent: ${report.totalRequestsSent}")
+        appendLine("Severity score: $score | Requests sent: ${report.totalRequestsSent}")
         if (report.haltedReason.isNotBlank()) {
             appendLine("Note: ${ScopeAuditRedactor.redact(report.haltedReason, extraSecrets, 240)}")
         }
@@ -361,7 +403,10 @@ object AuditReportCodec {
         appendLine("Findings (${report.findings.size}):")
         report.findings.forEach { raw ->
             val f = ScopeAuditRedactor.sanitizeFinding(raw, extraSecrets)
-            appendLine("- [${f.status.name}] ${f.checkName} (${f.targetDomain}): ${f.evidence}")
+            appendLine("- [${f.status.name} | ${f.severity.name} | conf=${f.confidence.name}] ${f.checkName} (${f.targetDomain}): ${f.evidence}")
+            if (f.falsePositiveNote.isNotBlank()) {
+                appendLine("  FP note: ${f.falsePositiveNote}")
+            }
         }
         if (report.advisoryNotes.isNotEmpty()) {
             appendLine()
@@ -377,6 +422,75 @@ object AuditReportCodec {
         appendLine(report.limitationsNotice)
     }.trim()
 
+    /** Exports a redacted HackerOne-style markdown draft for manual review before submission. */
+    fun toHackerOneDraft(
+        report: AuditReport,
+        diff: AuditReportDiff? = null,
+        extraSecrets: List<String> = emptyList()
+    ): String = buildString {
+        val score = if (report.severityScore > 0) report.severityScore else computeSeverityScore(report.findings)
+        val suspicious = report.findings.filter { it.status == CheckStatus.SUSPICIOUS }
+        val maxSev = suspicious.maxByOrNull { it.severity.weight }?.severity ?: FindingSeverity.INFO
+        appendLine("# Draft Security Observation Report — ${ScopeAuditRedactor.redact(report.targetDomain, extraSecrets, 128)}")
+        appendLine()
+        appendLine("**DRAFT ONLY — Verify every lead manually before submitting to any program.**")
+        appendLine()
+        appendLine("## Summary")
+        appendLine("- **Program:** ${ScopeAuditRedactor.redact(report.programName, extraSecrets, 80)}")
+        appendLine("- **Asset:** `${ScopeAuditRedactor.redact(report.targetDomain, extraSecrets, 128)}` (${report.targetType.name})")
+        appendLine("- **Highest Lead Severity:** ${maxSev.name} (Risk Score: $score)")
+        appendLine("- **Decision:** ${report.decision}")
+        appendLine("- **Read-Only Requests Sent:** ${report.totalRequestsSent}")
+        if (report.haltedReason.isNotBlank()) {
+            appendLine("- **Run Note:** ${ScopeAuditRedactor.redact(report.haltedReason, extraSecrets, 240)}")
+        }
+        appendLine()
+        appendLine("## Findings (${report.findings.size})")
+        if (suspicious.isNotEmpty()) {
+            appendLine()
+            appendLine("### Leads Requiring Manual Verification (${suspicious.size})")
+            suspicious.forEachIndexed { idx, raw ->
+                val f = ScopeAuditRedactor.sanitizeFinding(raw, extraSecrets)
+                appendLine("${idx + 1}. **${f.checkName}** — `${f.severity.name}` (Confidence: `${f.confidence.name}`)")
+                appendLine("   - **Evidence:** ${f.evidence}")
+                if (f.falsePositiveNote.isNotBlank()) {
+                    appendLine("   - **False-Positive Check:** ${f.falsePositiveNote}")
+                }
+            }
+        } else {
+            appendLine("- No `SUSPICIOUS` leads were flagged during this read-only run.")
+        }
+        val other = report.findings.filter { it.status != CheckStatus.SUSPICIOUS }
+        if (other.isNotEmpty()) {
+            appendLine()
+            appendLine("### Baseline & Inconclusive Checks (${other.size})")
+            other.forEach { raw ->
+                val f = ScopeAuditRedactor.sanitizeFinding(raw, extraSecrets)
+                appendLine("- `[${f.status.name}]` **${f.checkName}** (${f.severity.name}, conf=${f.confidence.name}): ${f.evidence}")
+            }
+        }
+        if (diff != null) {
+            appendLine()
+            appendLine("## Diff vs Previous Run (`${diff.previousReportId}`)")
+            appendLine("- **New:** ${diff.newFindings.size}")
+            appendLine("- **Resolved:** ${diff.resolvedFindings.size}")
+            appendLine("- **Unchanged:** ${diff.unchangedFindings.size}")
+        }
+        if (report.advisoryNotes.isNotEmpty()) {
+            appendLine()
+            appendLine("## Advisory Review Notes")
+            report.advisoryNotes.forEach { appendLine("- ${ScopeAuditRedactor.redact(it, extraSecrets, 600)}") }
+        }
+        if (report.omittedTestsNotice.isNotEmpty()) {
+            appendLine()
+            appendLine("## Omitted Mutating Tests")
+            report.omittedTestsNotice.forEach { appendLine("- $it") }
+        }
+        appendLine()
+        appendLine("## Limitations & Safety Notice")
+        appendLine(report.limitationsNotice)
+    }.trim()
+
     fun encodeResume(state: AuditResumeState, extraSecrets: List<String> = emptyList()): String {
         val findingsArr = JSONArray(
             state.findings.take(AuditConstants.MAX_FINDINGS_PER_REPORT).map {
@@ -388,6 +502,9 @@ object AuditReportCodec {
                     .put("evidence", f.evidence)
                     .put("timestampMs", f.timestampMs)
                     .put("category", f.category)
+                    .put("severity", f.severity.name)
+                    .put("confidence", f.confidence.name)
+                    .put("falsePositiveNote", f.falsePositiveNote)
             }
         )
         return JSONObject()
@@ -421,7 +538,10 @@ object AuditReportCodec {
                     status = runCatching { CheckStatus.valueOf(f.optString("status")) }.getOrDefault(CheckStatus.INCONCLUSIVE),
                     evidence = f.optString("evidence"),
                     timestampMs = f.optLong("timestampMs", 0L),
-                    category = f.optString("category", "web")
+                    category = f.optString("category", "web"),
+                    severity = runCatching { FindingSeverity.valueOf(f.optString("severity")) }.getOrDefault(FindingSeverity.INFO),
+                    confidence = runCatching { ConfidenceLevel.valueOf(f.optString("confidence")) }.getOrDefault(ConfidenceLevel.MEDIUM),
+                    falsePositiveNote = f.optString("falsePositiveNote", "")
                 )
             }
             AuditResumeState(

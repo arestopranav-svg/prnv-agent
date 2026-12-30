@@ -117,7 +117,7 @@ object ShopifyAuditEngine {
             gqlQuery: String? = null
         ): Pair<ShopifyCheckOutcome, Boolean> {
             val isGql = gqlQuery != null
-            if (isGql && ScopeAuditAiPipeline.isGqlMutationOrSubscription(gqlQuery!!)) {
+            if (gqlQuery != null && ScopeAuditAiPipeline.isGqlMutationOrSubscription(gqlQuery)) {
                 return ShopifyCheckOutcome(
                     name, category, method, displayEndpoint, expectedSafeStatuses, null,
                     CheckStatus.INCONCLUSIVE, "Blocked non-read-only GraphQL operation.", clock.nowMs()
@@ -280,8 +280,173 @@ object ShopifyAuditEngine {
             }
         }
 
+        // 6. Read-only storefront JSON/metadata checks (only when Shopify Mode is ON)
+        val storefront = runReadOnlyStorefrontChecks(
+            storeDomain = storeA,
+            profile = profile,
+            httpClient = httpClient,
+            clock = clock,
+            secrets = allSecrets
+        )
+        outcomes.addAll(storefront.outcomes)
+        if (storefront.customerDataDetected) {
+            return ShopifyAuditResult(
+                outcomes = reconcileVerdicts(outcomes, creds),
+                customerDataDetected = true,
+                haltedReason = storefront.haltedReason,
+                requestsUsed = (httpClient.requestsSentCount() - startReq).coerceAtLeast(0)
+            )
+        }
+
         return ShopifyAuditResult(
             outcomes = reconcileVerdicts(outcomes, creds),
+            requestsUsed = (httpClient.requestsSentCount() - startReq).coerceAtLeast(0)
+        )
+    }
+
+    /**
+     * Read-only public storefront checks for Shopify Mode ONLY:
+     * products.json, collections.json, cart.js, meta.json, theme disclosure, and checkout domain.
+     * Strictly gated by [ScopeAuditedHttpClient] and customer PII guard.
+     */
+    fun runReadOnlyStorefrontChecks(
+        storeDomain: String,
+        profile: ProgramProfile,
+        httpClient: ScopeAuditedHttpClient,
+        clock: AuditClock = SystemAuditClock,
+        secrets: List<String> = emptyList()
+    ): ShopifyAuditResult {
+        if (!profile.shopifyModeEnabled) {
+            return ShopifyAuditResult(
+                outcomes = emptyList(),
+                haltedReason = "Shopify Mode is OFF; storefront checks skipped."
+            )
+        }
+        val cleanDomain = normalizeStoreDomain(storeDomain).ifEmpty {
+            return ShopifyAuditResult(
+                outcomes = emptyList(),
+                haltedReason = "Invalid Shopify storefront domain."
+            )
+        }
+        val startReq = httpClient.requestsSentCount()
+        val results = mutableListOf<ShopifyCheckOutcome>()
+        val jsonEndpoints = listOf(
+            Triple("Storefront products.json", "/products.json?limit=1", "public catalog"),
+            Triple("Storefront collections.json", "/collections.json?limit=1", "public collections"),
+            Triple("Storefront cart.js", "/cart.js", "cart metadata"),
+            Triple("Storefront meta.json", "/meta.json", "store metadata")
+        )
+        for ((name, path, desc) in jsonEndpoints) {
+            val out = httpClient.execute(
+                HttpRequestSpec(
+                    method = "GET",
+                    url = "https://$cleanDomain$path",
+                    headers = mapOf("Accept" to "application/json"),
+                    followRedirects = false,
+                    requireHttps = true,
+                    maxBodyBytes = AuditConstants.MAX_SHOPIFY_JSON_BYTES
+                )
+            )
+            when (out) {
+                is AuditedHttpOutcome.Blocked ->
+                    results.add(ShopifyCheckOutcome(name, "storefront", "GET", path, setOf(200, 401, 403, 404), null, CheckStatus.INCONCLUSIVE, ScopeAuditRedactor.redact(out.reason, secrets), clock.nowMs()))
+                is AuditedHttpOutcome.BudgetExceeded ->
+                    results.add(ShopifyCheckOutcome(name, "storefront", "GET", path, setOf(200, 401, 403, 404), null, CheckStatus.INCONCLUSIVE, ScopeAuditRedactor.redact(out.reason, secrets), clock.nowMs()))
+                is AuditedHttpOutcome.Failure ->
+                    results.add(ShopifyCheckOutcome(name, "storefront", "GET", path, setOf(200, 401, 403, 404), null, CheckStatus.INCONCLUSIVE, ScopeAuditRedactor.redact(out.reason, secrets), clock.nowMs()))
+                is AuditedHttpOutcome.Ok -> {
+                    if (ScopeAuditRedactor.containsCustomerPii(out.body)) {
+                        results.add(
+                            ShopifyCheckOutcome(
+                                name, "storefront", "GET", path, setOf(200, 401, 403, 404), out.statusCode,
+                                CheckStatus.SUSPICIOUS,
+                                "HALTED: potential customer PII detected in storefront response; payload discarded.",
+                                clock.nowMs()
+                            )
+                        )
+                        return ShopifyAuditResult(
+                            outcomes = results,
+                            customerDataDetected = true,
+                            haltedReason = "Real customer PII detected; storefront audit halted.",
+                            requestsUsed = (httpClient.requestsSentCount() - startReq).coerceAtLeast(0)
+                        )
+                    }
+                    val note = if (out.statusCode == 200) {
+                        val parsed = runCatching { JSONObject(out.body) }.getOrNull()
+                        val schema = describePayload(parsed)
+                        "HTTP 200 ($desc exposed publicly) | keys=${schema.topKeys.joinToString(",")}; counts=${schema.itemCounts}"
+                    } else {
+                        "HTTP ${out.statusCode} ($desc not publicly exposed)"
+                    }
+                    results.add(
+                        ShopifyCheckOutcome(
+                            name, "storefront", "GET", path, setOf(200, 401, 403, 404), out.statusCode,
+                            CheckStatus.BASELINE, ScopeAuditRedactor.redact(note, secrets), clock.nowMs()
+                        )
+                    )
+                }
+            }
+        }
+
+        // Theme disclosure & checkout domain from storefront homepage (read-only HTML preview)
+        val homeOut = httpClient.execute(
+            HttpRequestSpec(
+                method = "GET",
+                url = "https://$cleanDomain/",
+                followRedirects = false,
+                requireHttps = true,
+                maxBodyBytes = AuditConstants.MAX_HTML_BYTES
+            )
+        )
+        when (homeOut) {
+            is AuditedHttpOutcome.Blocked -> {
+                results.add(ShopifyCheckOutcome("Storefront theme disclosure", "storefront", "GET", "/", setOf(200), null, CheckStatus.INCONCLUSIVE, ScopeAuditRedactor.redact(homeOut.reason, secrets), clock.nowMs()))
+                results.add(ShopifyCheckOutcome("Storefront checkout domain", "storefront", "GET", "/", setOf(200), null, CheckStatus.INCONCLUSIVE, ScopeAuditRedactor.redact(homeOut.reason, secrets), clock.nowMs()))
+            }
+            is AuditedHttpOutcome.BudgetExceeded -> {
+                results.add(ShopifyCheckOutcome("Storefront theme disclosure", "storefront", "GET", "/", setOf(200), null, CheckStatus.INCONCLUSIVE, ScopeAuditRedactor.redact(homeOut.reason, secrets), clock.nowMs()))
+                results.add(ShopifyCheckOutcome("Storefront checkout domain", "storefront", "GET", "/", setOf(200), null, CheckStatus.INCONCLUSIVE, ScopeAuditRedactor.redact(homeOut.reason, secrets), clock.nowMs()))
+            }
+            is AuditedHttpOutcome.Failure -> {
+                results.add(ShopifyCheckOutcome("Storefront theme disclosure", "storefront", "GET", "/", setOf(200), null, CheckStatus.INCONCLUSIVE, ScopeAuditRedactor.redact(homeOut.reason, secrets), clock.nowMs()))
+                results.add(ShopifyCheckOutcome("Storefront checkout domain", "storefront", "GET", "/", setOf(200), null, CheckStatus.INCONCLUSIVE, ScopeAuditRedactor.redact(homeOut.reason, secrets), clock.nowMs()))
+            }
+            is AuditedHttpOutcome.Ok -> {
+                val themeName = Regex("""Shopify\.theme\s*=\s*\{[^}]{0,300}"name"\s*:\s*"([^"]{1,64})"""", RegexOption.IGNORE_CASE)
+                    .find(homeOut.body)?.groupValues?.get(1)?.trim()
+                val themeId = Regex("""Shopify\.theme\s*=\s*\{[^}]{0,300}"id"\s*:\s*(\d{1,20})""", RegexOption.IGNORE_CASE)
+                    .find(homeOut.body)?.groupValues?.get(1)
+                val themeNote = when {
+                    !themeName.isNullOrBlank() -> "Theme disclosed: name=${themeName.take(40)}${if (themeId != null) " id=$themeId" else ""}"
+                    themeId != null -> "Theme ID disclosed: id=$themeId"
+                    else -> "No Shopify.theme metadata detected in homepage preview."
+                }
+                results.add(
+                    ShopifyCheckOutcome(
+                        "Storefront theme disclosure", "storefront", "GET", "/", setOf(200), homeOut.statusCode,
+                        CheckStatus.BASELINE, ScopeAuditRedactor.redact(themeNote, secrets), clock.nowMs()
+                    )
+                )
+
+                val checkoutHosts = Regex("""https://([a-z0-9.\-]*checkout[a-z0-9.\-]*|checkout\.shopify\.com)""", RegexOption.IGNORE_CASE)
+                    .findAll(homeOut.body).map { it.groupValues[1].lowercase(Locale.US) }.distinct().take(4).toList()
+                val checkoutHdr = homeOut.header("Link").orEmpty()
+                val checkoutNote = when {
+                    checkoutHosts.isNotEmpty() -> "Checkout domain reference(s): ${checkoutHosts.joinToString(", ")}"
+                    checkoutHdr.contains("checkout", ignoreCase = true) -> "Checkout referenced in Link header."
+                    else -> "No explicit checkout domain link found in homepage preview."
+                }
+                results.add(
+                    ShopifyCheckOutcome(
+                        "Storefront checkout domain", "storefront", "GET", "/", setOf(200), homeOut.statusCode,
+                        CheckStatus.BASELINE, ScopeAuditRedactor.redact(checkoutNote, secrets), clock.nowMs()
+                    )
+                )
+            }
+        }
+
+        return ShopifyAuditResult(
+            outcomes = results,
             requestsUsed = (httpClient.requestsSentCount() - startReq).coerceAtLeast(0)
         )
     }

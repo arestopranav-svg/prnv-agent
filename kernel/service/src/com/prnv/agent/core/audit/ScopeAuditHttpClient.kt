@@ -4,7 +4,9 @@ import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.InetSocketAddress
+import java.net.Socket
 import java.net.SocketTimeoutException
+import java.net.URI
 import java.net.URL
 import java.net.UnknownHostException
 import java.security.cert.CertificateParsingException
@@ -60,7 +62,8 @@ data class RawTlsInfo(
     val expiresAtMs: Long?,
     val subjectDnsNames: List<String>,
     val commonName: String?,
-    val verificationError: String? = null
+    val verificationError: String? = null,
+    val cipherSuite: String = "unknown"
 )
 
 sealed class AuditedHttpOutcome {
@@ -100,6 +103,25 @@ interface AuditTransport {
     ): RawHttpResponse
 
     fun inspectTls(host: String, port: Int, timeoutMs: Int): RawTlsInfo
+
+    /**
+     * Headers-only plain HTTP GET (no body read, no redirects) used solely by `https_redirect`
+     * so Android's global `usesCleartextTraffic="false"` does not need to be weakened.
+     */
+    fun rawHttpGetHeadersOnly(
+        host: String,
+        port: Int,
+        path: String,
+        headers: Map<String, String>,
+        timeoutMs: Int
+    ): RawHttpResponse = execute(
+        method = "GET",
+        url = "http://$host:$port$path",
+        headers = headers,
+        body = null,
+        timeoutMs = timeoutMs,
+        maxBodyBytes = 0
+    )
 }
 
 class RealAuditTransport : AuditTransport {
@@ -143,6 +165,58 @@ class RealAuditTransport : AuditTransport {
         }
     }
 
+    override fun rawHttpGetHeadersOnly(
+        host: String,
+        port: Int,
+        path: String,
+        headers: Map<String, String>,
+        timeoutMs: Int
+    ): RawHttpResponse {
+        val safeHost = host.replace("\r", "").replace("\n", "").trim()
+        val rawPath = path.replace("\r", "").replace("\n", "").ifEmpty { "/" }
+        val safePath = if (rawPath.startsWith("/")) rawPath else "/$rawPath"
+        val hostHeader = if (port == 80) safeHost else "$safeHost:$port"
+        val ua = headers.entries.firstOrNull { it.key.equals("User-Agent", ignoreCase = true) }
+            ?.value?.replace("\r", "")?.replace("\n", "").orEmpty()
+            .ifEmpty { AuditConstants.USER_AGENT_PREFIX }
+
+        val socket = Socket()
+        try {
+            socket.soTimeout = timeoutMs
+            socket.connect(InetSocketAddress(safeHost, port), timeoutMs)
+            val request = buildString {
+                append("GET ").append(safePath).append(" HTTP/1.1\r\n")
+                append("Host: ").append(hostHeader).append("\r\n")
+                append("User-Agent: ").append(ua).append("\r\n")
+                append("Connection: close\r\n")
+                append("\r\n")
+            }
+            val out = socket.getOutputStream()
+            out.write(request.toByteArray(Charsets.US_ASCII))
+            out.flush()
+
+            // Read ONLY headers up to \r\n\r\n (or \n\n), strictly bounded; never read the body.
+            val headerBytes = ByteArrayOutputStream()
+            val input = socket.getInputStream()
+            var state = 0
+            while (headerBytes.size() < AuditConstants.MAX_RAW_HTTP_HEADER_BYTES) {
+                val b = input.read()
+                if (b < 0) break
+                headerBytes.write(b)
+                state = when {
+                    b == '\r'.code && (state == 0 || state == 2) -> state + 1
+                    b == '\n'.code && (state == 1 || state == 3) -> state + 1
+                    b == '\n'.code -> 4
+                    else -> 0
+                }
+                if (state == 4) break
+            }
+            return ScopeAuditedHttpClient.parseRawHttpHeadersOnly(headerBytes.toString(Charsets.ISO_8859_1.name()))
+        } finally {
+            runCatching { socket.close() }
+        }
+    }
+
     override fun inspectTls(host: String, port: Int, timeoutMs: Int): RawTlsInfo {
         val factory = SSLSocketFactory.getDefault() as SSLSocketFactory
         var rawSocket: SSLSocket? = null
@@ -157,6 +231,7 @@ class RealAuditTransport : AuditTransport {
 
             val session = rawSocket.session
             val protocol = session.protocol ?: "unknown"
+            val cipher = session.cipherSuite ?: "unknown"
             val certs = session.peerCertificates
             val leaf = certs.firstOrNull() as? X509Certificate
             val sans = mutableListOf<String>()
@@ -178,7 +253,8 @@ class RealAuditTransport : AuditTransport {
                 protocol = protocol,
                 expiresAtMs = leaf?.notAfter?.time,
                 subjectDnsNames = sans,
-                commonName = cn
+                commonName = cn,
+                cipherSuite = cipher
             )
         } catch (e: SSLPeerUnverifiedException) {
             return RawTlsInfo("unknown", null, emptyList(), null, verificationError = "hostname mismatch: ${e.message}")
@@ -228,10 +304,10 @@ class ScopeAuditedHttpClient(
     @Synchronized
     fun remainingBudget(): Int = (maxBudget - totalRequestsSent).coerceAtLeast(0)
 
-    /** Only GET and read-only POST (for GraphQL queries) are permitted. */
+    /** Only GET, OPTIONS, and read-only POST (for GraphQL queries) are permitted. */
     fun execute(spec: HttpRequestSpec): AuditedHttpOutcome {
         val method = spec.method.uppercase(Locale.US)
-        if (method != "GET" && method != "POST") {
+        if (method != "GET" && method != "POST" && method != "OPTIONS") {
             return AuditedHttpOutcome.Blocked("Method '$method' is blocked by read-only policy.")
         }
 
@@ -344,6 +420,58 @@ class ScopeAuditedHttpClient(
         return AuditedHttpOutcome.Failure("No response received.", usedHere)
     }
 
+    /**
+     * Headers-only plain HTTP GET used strictly for checking HTTP->HTTPS redirect on the exact
+     * ScopeGate-approved host. Enforces ScopeGate, DNS rebinding guard, rate limit, budget,
+     * custom User-Agent, zero body read, and NO redirect following.
+     */
+    fun httpGetHeadersOnly(url: String, timeoutMs: Int = AuditConstants.REQUEST_TIMEOUT_MS): AuditedHttpOutcome {
+        val trimmed = url.trim()
+        val gateDecision = scopeGate.checkUrl(trimmed, requireHttps = false)
+        if (gateDecision is ScopeGate.Decision.Blocked) {
+            return AuditedHttpOutcome.Blocked(gateDecision.reason, 0)
+        }
+        val allowed = gateDecision as ScopeGate.Decision.Allowed
+        if (allowed.scheme != "http") {
+            return AuditedHttpOutcome.Blocked("Expected http:// URL for headers-only redirect check.", 0)
+        }
+        val dnsBlock = scopeGate.checkResolvedAddresses(allowed.normalizedHost, allowed.isExplicitPrivateIp)
+        if (dnsBlock is ScopeGate.Decision.Blocked) {
+            return AuditedHttpOutcome.Blocked(dnsBlock.reason, 0)
+        }
+        val path = runCatching {
+            val u = URI(trimmed)
+            val p = u.rawPath.orEmpty().ifEmpty { "/" }
+            val q = u.rawQuery?.let { "?$it" }.orEmpty()
+            p + q
+        }.getOrDefault("/")
+        if (!consumeBudgetAndPace()) {
+            return AuditedHttpOutcome.BudgetExceeded("Request budget reached ($maxBudget max requests per run).", 0)
+        }
+        val response = try {
+            transport.rawHttpGetHeadersOnly(
+                host = allowed.normalizedHost,
+                port = allowed.port,
+                path = path,
+                headers = mapOf("User-Agent" to userAgent),
+                timeoutMs = timeoutMs
+            )
+        } catch (e: Exception) {
+            return AuditedHttpOutcome.Failure(formatError(e, timeoutMs), 1)
+        }
+        val safeHeaders = response.headers.entries
+            .filterNot { it.key.equals("set-cookie", ignoreCase = true) }
+            .associate { it.key.lowercase(Locale.US) to it.value }
+        return AuditedHttpOutcome.Ok(
+            finalUrl = trimmed,
+            statusCode = response.statusCode,
+            headers = safeHeaders,
+            body = "",
+            cookies = emptyList(),
+            requestsUsed = 1
+        )
+    }
+
     fun inspectTls(rawHost: String, port: Int = 443, timeoutMs: Int = AuditConstants.REQUEST_TIMEOUT_MS): AuditedTlsOutcome {
         val gateDecision = scopeGate.checkHost(rawHost, scheme = "https", port = port)
         if (gateDecision is ScopeGate.Decision.Blocked) {
@@ -424,6 +552,26 @@ class ScopeAuditedHttpClient(
                 out.add(CookieFlagMeta(cookieName, hasSecure, hasHttpOnly, hasSameSite))
             }
             return out
+        }
+
+        /** Parses an HTTP status line + header block without touching any response body. */
+        internal fun parseRawHttpHeadersOnly(rawHeaderBlock: String): RawHttpResponse {
+            val lines = rawHeaderBlock.replace("\r\n", "\n").split('\n')
+            val statusLine = lines.firstOrNull()?.trim().orEmpty()
+            val statusCode = Regex("""^HTTP/\d(?:\.\d)?\s+(\d{3})\b""")
+                .find(statusLine)?.groupValues?.get(1)?.toIntOrNull()
+                ?: throw IOException("Invalid HTTP status line")
+            val headers = LinkedHashMap<String, MutableList<String>>()
+            for (line in lines.drop(1)) {
+                if (line.isBlank()) break
+                val colon = line.indexOf(':')
+                if (colon <= 0) continue
+                val key = line.substring(0, colon).trim().lowercase(Locale.US)
+                val value = line.substring(colon + 1).trim()
+                if (key == "set-cookie") continue
+                headers.getOrPut(key) { mutableListOf() }.add(value)
+            }
+            return RawHttpResponse(statusCode, headers, body = "")
         }
     }
 }

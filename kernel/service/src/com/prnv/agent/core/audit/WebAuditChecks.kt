@@ -24,7 +24,20 @@ class WebCheckContext(
         val error: String?
     )
 
+    data class CachedHtmlResponse(
+        val statusCode: Int?,
+        val body: String,
+        val error: String?
+    )
+
+    data class CachedJsResponse(
+        val body: String,
+        val sourceMapHeader: String
+    )
+
     private val httpsCache = mutableMapOf<String, CachedHttpsResponse>()
+    private val htmlCache = mutableMapOf<String, CachedHtmlResponse>()
+    private val jsCache = mutableMapOf<String, CachedJsResponse?>()
 
     fun fetchHttpsOnce(normalizedHost: String): CachedHttpsResponse {
         httpsCache[normalizedHost]?.let { return it }
@@ -58,13 +71,59 @@ class WebCheckContext(
         return entry
     }
 
+    /** Fetches homepage HTML once per host (strictly bounded at [AuditConstants.MAX_HTML_BYTES]). */
+    fun fetchHomepageHtmlOnce(normalizedHost: String): CachedHtmlResponse {
+        htmlCache[normalizedHost]?.let { return it }
+        val outcome = httpClient.execute(
+            HttpRequestSpec(
+                method = "GET",
+                url = "https://$normalizedHost/",
+                followRedirects = true,
+                maxRedirects = AuditConstants.MAX_REDIRECTS,
+                requireHttps = true,
+                maxBodyBytes = AuditConstants.MAX_HTML_BYTES
+            )
+        )
+        val entry = when (outcome) {
+            is AuditedHttpOutcome.Ok -> CachedHtmlResponse(outcome.statusCode, outcome.body, null)
+            is AuditedHttpOutcome.Blocked -> CachedHtmlResponse(null, "", outcome.reason)
+            is AuditedHttpOutcome.BudgetExceeded -> CachedHtmlResponse(null, "", outcome.reason)
+            is AuditedHttpOutcome.Failure -> CachedHtmlResponse(null, "", outcome.reason)
+        }
+        htmlCache[normalizedHost] = entry
+        return entry
+    }
+
+    /** Fetches a same-origin JS file once (strictly bounded at [AuditConstants.MAX_JS_FILE_BYTES]). */
+    fun fetchJsOnce(jsUrl: String): CachedJsResponse? {
+        if (jsCache.containsKey(jsUrl)) return jsCache[jsUrl]
+        val outcome = httpClient.execute(
+            HttpRequestSpec(
+                method = "GET",
+                url = jsUrl,
+                followRedirects = false,
+                requireHttps = true,
+                maxBodyBytes = AuditConstants.MAX_JS_FILE_BYTES
+            )
+        )
+        val entry = if (outcome is AuditedHttpOutcome.Ok && outcome.statusCode == 200) {
+            val mapHdr = outcome.header("SourceMap") ?: outcome.header("X-SourceMap") ?: ""
+            CachedJsResponse(outcome.body, mapHdr.trim())
+        } else null
+        jsCache[jsUrl] = entry
+        return entry
+    }
+
     fun clearCache() {
         httpsCache.clear()
+        htmlCache.clear()
+        jsCache.clear()
     }
 }
 
 /**
- * Plugin registry mirroring checks/registry.py with the exact 8 registered check names.
+ * Plugin registry mirroring checks/registry.py with the original 8 checks
+ * plus the 11 Update 6.1 Addendum read-only checks (19 total).
  */
 object CheckRegistry {
     private val plugins = LinkedHashMap<String, WebCheckFn>()
@@ -78,6 +137,17 @@ object CheckRegistry {
         register("server_disclosure", WebCheckFn { target, ctx -> WebAuditChecks.check_server_disclosure(target, ctx) })
         register("exposed_files", WebCheckFn { target, ctx -> WebAuditChecks.check_exposed_files(target, ctx) })
         register("security_txt", WebCheckFn { target, ctx -> WebAuditChecks.check_security_txt(target, ctx) })
+        register("robots_txt", WebCheckFn { target, ctx -> WebAuditExtendedChecks.check_robots_txt(target, ctx) })
+        register("sitemap_xml", WebCheckFn { target, ctx -> WebAuditExtendedChecks.check_sitemap_xml(target, ctx) })
+        register("http_options", WebCheckFn { target, ctx -> WebAuditExtendedChecks.check_http_options(target, ctx) })
+        register("redirect_chain", WebCheckFn { target, ctx -> WebAuditExtendedChecks.check_redirect_chain(target, ctx) })
+        register("mixed_content", WebCheckFn { target, ctx -> WebAuditExtendedChecks.check_mixed_content(target, ctx) })
+        register("cache_headers", WebCheckFn { target, ctx -> WebAuditExtendedChecks.check_cache_headers(target, ctx) })
+        register("csp_analysis", WebCheckFn { target, ctx -> WebAuditExtendedChecks.check_csp_analysis(target, ctx) })
+        register("clickjacking", WebCheckFn { target, ctx -> WebAuditExtendedChecks.check_clickjacking(target, ctx) })
+        register("source_maps", WebCheckFn { target, ctx -> WebAuditExtendedChecks.check_source_maps(target, ctx) })
+        register("js_secret_scan", WebCheckFn { target, ctx -> WebAuditExtendedChecks.check_js_secret_scan(target, ctx) })
+        register("well_known_endpoints", WebCheckFn { target, ctx -> WebAuditExtendedChecks.check_well_known_endpoints(target, ctx) })
     }
 
     fun register(name: String, fn: WebCheckFn) {
@@ -96,6 +166,7 @@ object CheckRegistry {
         val after = ctx.httpClient.requestsSentCount()
         return result.copy(
             evidence = ScopeAuditRedactor.redact(result.evidence),
+            falsePositiveNote = ScopeAuditRedactor.redact(result.falsePositiveNote, maxChars = 240),
             timestampMs = if (result.timestampMs > 0L) result.timestampMs else ctx.clock.nowMs(),
             requestsUsed = (after - before).coerceAtLeast(0)
         )
@@ -117,7 +188,12 @@ object WebAuditChecks {
         "/.git/config",
         "/backup.zip",
         "/config.php.bak",
-        "/.DS_Store"
+        "/.DS_Store",
+        "/wp-config.php.bak",
+        "/phpinfo.php",
+        "/server-status",
+        "/.htpasswd",
+        "/swagger.json"
     )
 
     private val sessionCookieTerms = listOf("session", "sess", "auth", "token", "jwt", "sid", "login")
@@ -139,15 +215,8 @@ object WebAuditChecks {
         if (host == null) {
             return CheckResult("https_redirect", CheckStatus.INCONCLUSIVE, blockReason ?: "Blocked by scope gate.", ctx.clock.nowMs())
         }
-        val outcome = ctx.httpClient.execute(
-            HttpRequestSpec(
-                method = "GET",
-                url = "http://$host/",
-                followRedirects = false,
-                requireHttps = false,
-                maxBodyBytes = AuditConstants.MAX_RESPONSE_PREVIEW_BYTES
-            )
-        )
+        // Uses dedicated headers-only raw socket GET on port 80 so Android global usesCleartextTraffic stays false.
+        val outcome = ctx.httpClient.httpGetHeadersOnly("http://$host/")
         return when (outcome) {
             is AuditedHttpOutcome.Blocked ->
                 CheckResult("https_redirect", CheckStatus.INCONCLUSIVE, outcome.reason, ctx.clock.nowMs())
@@ -168,36 +237,59 @@ object WebAuditChecks {
                                     "https_redirect",
                                     CheckStatus.INCONCLUSIVE,
                                     "HTTP $status redirects to HTTPS target blocked by scope gate ($safeLoc): ${hopDecision.reason}",
-                                    ctx.clock.nowMs()
+                                    ctx.clock.nowMs(),
+                                    severity = FindingSeverity.INFO,
+                                    confidence = ConfidenceLevel.HIGH,
+                                    falsePositiveNote = "Redirect to a different/out-of-scope host is intentionally not followed."
                                 )
                             } else {
-                                CheckResult(
-                                    "https_redirect",
-                                    CheckStatus.SAFE,
-                                    "HTTP $status redirects to HTTPS ($safeLoc).",
-                                    ctx.clock.nowMs()
-                                )
+                                val allowedDest = hopDecision as ScopeGate.Decision.Allowed
+                                if (allowedDest.normalizedHost != host) {
+                                    CheckResult(
+                                        "https_redirect",
+                                        CheckStatus.INCONCLUSIVE,
+                                        "HTTP $status redirects to a different host ($safeLoc); not followed.",
+                                        ctx.clock.nowMs(),
+                                        severity = FindingSeverity.INFO,
+                                        confidence = ConfidenceLevel.HIGH
+                                    )
+                                } else {
+                                    CheckResult(
+                                        "https_redirect",
+                                        CheckStatus.SAFE,
+                                        "HTTP $status redirects to HTTPS ($safeLoc).",
+                                        ctx.clock.nowMs(),
+                                        severity = FindingSeverity.INFO,
+                                        confidence = ConfidenceLevel.HIGH
+                                    )
+                                }
                             }
                         } else {
                             CheckResult(
                                 "https_redirect",
                                 CheckStatus.SUSPICIOUS,
                                 "HTTP $status redirects to non-HTTPS Location (${safeLoc.ifEmpty { "empty" }}).",
-                                ctx.clock.nowMs()
+                                ctx.clock.nowMs(),
+                                severity = FindingSeverity.MEDIUM,
+                                confidence = ConfidenceLevel.HIGH
                             )
                         }
                     }
                     status in 200..299 -> CheckResult(
                         "https_redirect",
                         CheckStatus.SUSPICIOUS,
-                        "HTTP $status served content over plain HTTP without redirecting to HTTPS.",
-                        ctx.clock.nowMs()
+                        "HTTP $status served over plain HTTP without redirecting to HTTPS (headers only).",
+                        ctx.clock.nowMs(),
+                        severity = FindingSeverity.MEDIUM,
+                        confidence = ConfidenceLevel.HIGH
                     )
                     else -> CheckResult(
                         "https_redirect",
                         CheckStatus.INCONCLUSIVE,
                         "HTTP $status returned over plain HTTP without redirect.",
-                        ctx.clock.nowMs()
+                        ctx.clock.nowMs(),
+                        severity = FindingSeverity.INFO,
+                        confidence = ConfidenceLevel.LOW
                     )
                 }
             }
@@ -254,7 +346,14 @@ object WebAuditChecks {
             return CheckResult("cookie_flags", CheckStatus.INCONCLUSIVE, resp.error, ctx.clock.nowMs())
         }
         if (resp.cookies.isEmpty()) {
-            return CheckResult("cookie_flags", CheckStatus.INCONCLUSIVE, "No Set-Cookie headers returned on HTTPS response.", ctx.clock.nowMs())
+            return CheckResult(
+                "cookie_flags",
+                CheckStatus.BASELINE,
+                "No Set-Cookie headers returned on HTTPS response (baseline — no cookies set).",
+                ctx.clock.nowMs(),
+                severity = FindingSeverity.INFO,
+                confidence = ConfidenceLevel.HIGH
+            )
         }
 
         val parts = mutableListOf<String>()
@@ -328,10 +427,36 @@ object WebAuditChecks {
                 val daysLeft = (expiresAt - ctx.clock.nowMs()) / 86_400_000L
                 val hostnameMatch = certMatchesHost(info, host)
                 val versionOk = info.protocol == "TLSv1.2" || info.protocol == "TLSv1.3"
-                val expiryOk = daysLeft >= MIN_EXPIRY_DAYS
-                val evidence = "TLS=${info.protocol} | expires_in=${daysLeft}d | hostname_match=$hostnameMatch"
-                val status = if (!versionOk || !expiryOk || !hostnameMatch) CheckStatus.SUSPICIOUS else CheckStatus.SAFE
-                CheckResult("tls_certificate", status, evidence, ctx.clock.nowMs())
+                val sanPreview = if (info.subjectDnsNames.isNotEmpty()) {
+                    info.subjectDnsNames.take(5).joinToString(",") + if (info.subjectDnsNames.size > 5) "+${info.subjectDnsNames.size - 5}" else ""
+                } else info.commonName.orEmpty().ifEmpty { "none" }
+                val expiryWarning = when {
+                    daysLeft < 0L -> "EXPIRED"
+                    daysLeft <= 7L -> "WARNING<=7d"
+                    daysLeft <= 14L -> "WARNING<=14d"
+                    daysLeft <= 30L -> "NOTICE<=30d"
+                    else -> "ok"
+                }
+                val severity = when {
+                    !hostnameMatch || !versionOk || daysLeft <= 7L -> FindingSeverity.HIGH
+                    daysLeft <= 14L -> FindingSeverity.MEDIUM
+                    daysLeft <= 30L -> FindingSeverity.LOW
+                    else -> FindingSeverity.INFO
+                }
+                val status = when {
+                    !versionOk || !hostnameMatch || daysLeft < MIN_EXPIRY_DAYS -> CheckStatus.SUSPICIOUS
+                    daysLeft <= 30L -> CheckStatus.BASELINE
+                    else -> CheckStatus.SAFE
+                }
+                val evidence = "TLS=${info.protocol} | cipher=${info.cipherSuite} | SANs=[$sanPreview] | expires_in=${daysLeft}d ($expiryWarning) | hostname_match=$hostnameMatch"
+                CheckResult(
+                    "tls_certificate",
+                    status,
+                    evidence,
+                    ctx.clock.nowMs(),
+                    severity = severity,
+                    confidence = ConfidenceLevel.HIGH
+                )
             }
         }
     }
@@ -371,12 +496,26 @@ object WebAuditChecks {
                     lastAcac = outcome.header("Access-Control-Allow-Credentials")?.trim().orEmpty()
                     val acaoNorm = lastAcao.lowercase(Locale.US)
                     val acacTrue = lastAcac.equals("true", ignoreCase = true)
-                    if (acacTrue && (acaoNorm == EVIL_ORIGIN || acaoNorm == "*")) {
+                    if (acaoNorm == EVIL_ORIGIN && acacTrue) {
                         return CheckResult(
                             "cors_policy",
                             CheckStatus.SUSPICIOUS,
-                            "HTTP $lastStatus | ACAO=$lastAcao | ACAC=$lastAcac",
-                            ctx.clock.nowMs()
+                            "HTTP $lastStatus | ACAO=$lastAcao | ACAC=$lastAcac | Origin reflection with credentials enabled.",
+                            ctx.clock.nowMs(),
+                            severity = FindingSeverity.HIGH,
+                            confidence = ConfidenceLevel.HIGH,
+                            falsePositiveNote = "Verify in a browser whether authenticated endpoints return sensitive data under this policy."
+                        )
+                    }
+                    if (acaoNorm == "*" && acacTrue) {
+                        return CheckResult(
+                            "cors_policy",
+                            CheckStatus.BASELINE,
+                            "HTTP $lastStatus | ACAO=* | ACAC=$lastAcac | Wildcard with credentials (browsers reject this combination).",
+                            ctx.clock.nowMs(),
+                            severity = FindingSeverity.LOW,
+                            confidence = ConfidenceLevel.HIGH,
+                            falsePositiveNote = "Standard browsers refuse Access-Control-Allow-Origin: * with credentials."
                         )
                     }
                     if (lastStatus !in redirectStatuses) break
@@ -403,8 +542,22 @@ object WebAuditChecks {
                 }
             }
         }
-        val evidence = "HTTP $lastStatus | ACAO=${lastAcao.ifEmpty { "none" }} | ACAC=${lastAcac.ifEmpty { "none" }}"
-        return CheckResult("cors_policy", CheckStatus.BASELINE, evidence, ctx.clock.nowMs())
+        val acaoLower = lastAcao.lowercase(Locale.US)
+        val note = when {
+            acaoLower == EVIL_ORIGIN -> " (reflected WITHOUT credentials)"
+            acaoLower == "*" -> " (public wildcard without credentials)"
+            else -> ""
+        }
+        val evidence = "HTTP $lastStatus | ACAO=${lastAcao.ifEmpty { "none" }} | ACAC=${lastAcac.ifEmpty { "none" }}$note"
+        return CheckResult(
+            "cors_policy",
+            CheckStatus.BASELINE,
+            evidence,
+            ctx.clock.nowMs(),
+            severity = if (acaoLower == EVIL_ORIGIN) FindingSeverity.LOW else FindingSeverity.INFO,
+            confidence = ConfidenceLevel.HIGH,
+            falsePositiveNote = if (acaoLower == "*") "Wildcard CORS without credentials is common for public resources." else ""
+        )
     }
 
     @Suppress("FunctionName")

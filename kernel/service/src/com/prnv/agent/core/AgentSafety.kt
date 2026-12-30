@@ -119,7 +119,6 @@ internal object AgentSafety {
     )
 
     private val strongPaymentPageSignals = listOf(
-        "start free trial" to Regex("""\bstart\s+(?:your\s+)?free\s+trial\b""", RegexOption.IGNORE_CASE),
         "proceed to checkout" to Regex("""\bproceed\s+to\s+checkout\b""", RegexOption.IGNORE_CASE),
         "proceed to pay" to Regex("""\bproceed\s+to\s+pay\b""", RegexOption.IGNORE_CASE),
         "payment method" to Regex("""\bpayment\s+method\b""", RegexOption.IGNORE_CASE),
@@ -133,21 +132,34 @@ internal object AgentSafety {
         "confirm subscription" to Regex("""\bconfirm\s+subscription\b""", RegexOption.IGNORE_CASE)
     )
 
-    private val weakPaymentPageSignals = listOf(
-        "free trial" to Regex("""\bfree\s+trial\b""", RegexOption.IGNORE_CASE),
+    private val priceRegex = Regex(
+        """(?:₹|\$|€|£|\brs\.?\s*|\binr\s*|\busd\s*)\s*\d+(?:[.,]\d{1,2})?""",
+        RegexOption.IGNORE_CASE
+    )
+    private val recurringPriceTermRegex = Regex(
+        """\b(?:per\s+month|/month|/mo|per\s+year|/year|/yr|after\s+\d+\s+days?)\b""",
+        RegexOption.IGNORE_CASE
+    )
+    private val startFreeTrialRegex = Regex(
+        """\bstart\s+(?:your\s+)?(?:\d+[\s-]?day\s+)?free\s+trial\b""",
+        RegexOption.IGNORE_CASE
+    )
+    private val planConfirmRegex = Regex(
+        """\b(?:monthly|annual|yearly)\s+plan\b""",
+        RegexOption.IGNORE_CASE
+    )
+    private val checkoutActionSignals = listOf(
+        "buy now" to Regex("""\bbuy\s+now\b""", RegexOption.IGNORE_CASE),
+        "buy" to Regex("""\bbuy\b""", RegexOption.IGNORE_CASE),
+        "pay now" to Regex("""\bpay\s+now\b""", RegexOption.IGNORE_CASE),
+        "pay" to Regex("""\bpay\b""", RegexOption.IGNORE_CASE),
         "subscribe" to Regex("""\bsubscribe(?:\s+now)?\b""", RegexOption.IGNORE_CASE),
-        "subscription" to Regex("""\bsubscription\b""", RegexOption.IGNORE_CASE),
         "checkout" to Regex("""\bcheckout\b""", RegexOption.IGNORE_CASE),
         "billing" to Regex("""\bbilling\b""", RegexOption.IGNORE_CASE),
-        "pay now" to Regex("""\bpay\s+now\b""", RegexOption.IGNORE_CASE),
-        "buy now" to Regex("""\bbuy\s+now\b""", RegexOption.IGNORE_CASE),
         "total due" to Regex("""\btotal\s+due\b""", RegexOption.IGNORE_CASE),
         "renews at" to Regex("""\brenews?\s+(?:at|for|on)\b""", RegexOption.IGNORE_CASE),
-        "per month" to Regex("""\b(?:per\s+month|/month|/mo)\b""", RegexOption.IGNORE_CASE),
-        "per year" to Regex("""\b(?:per\s+year|/year|/yr)\b""", RegexOption.IGNORE_CASE),
-        "monthly plan" to Regex("""\b(?:monthly|annual|yearly)\s+plan\b""", RegexOption.IGNORE_CASE),
         "credit/debit card" to Regex("""\b(?:credit|debit)\s+card\b""", RegexOption.IGNORE_CASE),
-        "upi" to Regex("""\bupi\b""", RegexOption.IGNORE_CASE)
+        "cvv" to Regex("""\bcvv\b""", RegexOption.IGNORE_CASE)
     )
 
     private val paymentProcessingRegex = Regex(
@@ -157,6 +169,12 @@ internal object AgentSafety {
 
     /**
      * Pure policy helper for unexpected payment, free trial, subscription, or checkout pages.
+     * Avoids false positives on normal homepages (e.g., Audible homepage with a "Start free trial"
+     * marketing banner, search box, or book list). Triggers only when real payment UI is visible:
+     * - a known payment app package,
+     * - explicit checkout/card/UPI/billing confirmation UI,
+     * - a price paired with Buy/Pay/Subscribe/Checkout/Card/Billing/Total due signals, or
+     * - a recurring/plan trial confirmation screen.
      * Existing classifyAction hard-block rules always stay active — stricter rule wins.
      */
     fun evaluatePaymentPage(
@@ -180,15 +198,33 @@ internal object AgentSafety {
                 strongHit = true
             }
         }
-        var weakHits = 0
-        for ((name, regex) in weakPaymentPageSignals) {
+
+        val hasPrice = priceRegex.containsMatchIn(combinedScreen)
+        val hasRecurring = recurringPriceTermRegex.containsMatchIn(combinedScreen)
+        val hasStartTrial = startFreeTrialRegex.containsMatchIn(combinedScreen)
+        val hasPlanConfirm = planConfirmRegex.containsMatchIn(combinedScreen)
+        val actionHits = mutableListOf<String>()
+        for ((name, regex) in checkoutActionSignals) {
             if (regex.containsMatchIn(combinedScreen)) {
-                matched.add(name)
-                weakHits++
+                actionHits.add(name)
             }
         }
 
-        val isPaymentPage = strongHit || weakHits >= AgentConstants.PAYMENT_PAGE_MIN_WEAK_SIGNALS
+        if (hasPrice && actionHits.isNotEmpty()) {
+            matched.add("price")
+            matched.addAll(actionHits)
+            strongHit = true
+        } else if (hasPrice && hasRecurring && hasStartTrial) {
+            matched.add("price")
+            matched.add("recurring_trial")
+            strongHit = true
+        } else if (hasStartTrial && hasPlanConfirm) {
+            matched.add("start_free_trial")
+            matched.add("plan_confirm")
+            strongHit = true
+        }
+
+        val isPaymentPage = strongHit
         if (!isPaymentPage) {
             return PaymentPageDecision(
                 action = PaymentPageAction.ALLOW,

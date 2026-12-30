@@ -399,14 +399,25 @@ internal data class CheckSpecMeta(
 
 internal object WebAuditCheckSpecs {
     fun forName(name: String): CheckSpecMeta = when (name) {
-        "https_redirect" -> CheckSpecMeta(listOf("GET (HTTP)"), 1, false, "Check plain HTTP -> HTTPS redirect without following.")
+        "https_redirect" -> CheckSpecMeta(listOf("GET (HTTP headers-only socket)"), 1, false, "Check plain HTTP -> HTTPS redirect via port-80 headers only.")
         "security_headers" -> CheckSpecMeta(listOf("GET (HTTPS)"), 1, false, "Check presence of key security headers (names only).")
         "cookie_flags" -> CheckSpecMeta(listOf("GET (HTTPS cached)"), 1, false, "Check Set-Cookie names and flags only (values discarded).")
-        "tls_certificate" -> CheckSpecMeta(listOf("TLS handshake"), 1, false, "Inspect TLS version, expiry days left, and hostname match.")
-        "cors_policy" -> CheckSpecMeta(listOf("GET (HTTPS)"), 2, false, "Send Origin: https://evil.example and inspect ACAO/ACAC.")
+        "tls_certificate" -> CheckSpecMeta(listOf("TLS handshake"), 1, false, "Inspect TLS version, cipher, SAN list, expiry (30/14/7d warnings).")
+        "cors_policy" -> CheckSpecMeta(listOf("GET (HTTPS)"), 2, false, "Send Origin: https://evil.example and inspect ACAO/ACAC (HIGH only on reflected+creds).")
         "server_disclosure" -> CheckSpecMeta(listOf("GET (HTTPS cached)"), 1, false, "Inspect Server / X-Powered-By for version disclosure.")
-        "exposed_files" -> CheckSpecMeta(listOf("GET (HTTPS, 0 body bytes)"), 5, true, "Check 5 common sensitive paths (status + Content-Type only).")
+        "exposed_files" -> CheckSpecMeta(listOf("GET (HTTPS, 0 body bytes)"), WebAuditChecks.EXPOSED_PATHS.size, true, "Check ${WebAuditChecks.EXPOSED_PATHS.size} common sensitive paths (status + Content-Type only).")
         "security_txt" -> CheckSpecMeta(listOf("GET (HTTPS, 0 body bytes)"), 1, false, "Check /.well-known/security.txt presence only.")
+        "robots_txt" -> CheckSpecMeta(listOf("GET (HTTPS, 4KB max)"), 1, false, "Inspect /robots.txt Disallow entries (bounded).")
+        "sitemap_xml" -> CheckSpecMeta(listOf("GET (HTTPS, 4KB max)"), 1, false, "Inspect /sitemap.xml presence and entry count (bounded).")
+        "http_options" -> CheckSpecMeta(listOf("OPTIONS (HTTPS, 0 body bytes)"), 1, false, "Inspect Allow header for risky HTTP methods.")
+        "redirect_chain" -> CheckSpecMeta(listOf("GET (HTTPS, max 3 hops)"), 3, false, "Trace HTTPS redirect chain and stop at any scope block.")
+        "mixed_content" -> CheckSpecMeta(listOf("GET (HTTPS HTML cached)"), 1, false, "Inspect homepage HTML for plain http:// subresource references.")
+        "cache_headers" -> CheckSpecMeta(listOf("GET (HTTPS cached)"), 1, false, "Inspect Cache-Control, Pragma, Expires, and Vary headers.")
+        "csp_analysis" -> CheckSpecMeta(listOf("GET (HTTPS cached)"), 1, false, "Deep CSP analysis for unsafe-inline/eval, wildcards, missing directives.")
+        "clickjacking" -> CheckSpecMeta(listOf("GET (HTTPS cached)"), 1, false, "Check X-Frame-Options and CSP frame-ancestors protection.")
+        "source_maps" -> CheckSpecMeta(listOf("GET (HTTPS, 0 body bytes map probe)"), 4, false, "Check SourceMap header and bounded same-origin JS sourceMappingURL.")
+        "js_secret_scan" -> CheckSpecMeta(listOf("GET (HTTPS, max 3 JS x 32KB)"), 3, false, "Scan bounded same-origin JS files for secret patterns (redacted only).")
+        "well_known_endpoints" -> CheckSpecMeta(listOf("GET (HTTPS, 1KB max)"), 4, false, "Check security.txt, openid-configuration, AASA, and assetlinks.json.")
         else -> CheckSpecMeta(listOf("GET"), 1, true, "Read-only web audit check.")
     }
 }

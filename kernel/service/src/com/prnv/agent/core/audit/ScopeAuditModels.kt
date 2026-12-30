@@ -25,6 +25,10 @@ object AuditConstants {
     const val MAX_SAVED_REPORTS = 20
     const val MAX_FINDINGS_PER_REPORT = 64
     const val MAX_RESPONSE_PREVIEW_BYTES = 1_024
+    const val MAX_HTML_BYTES = 65_536
+    const val MAX_JS_SCAN_FILES = 3
+    const val MAX_JS_FILE_BYTES = 32_768
+    const val MAX_RAW_HTTP_HEADER_BYTES = 8_192
     const val MAX_SHOPIFY_JSON_BYTES = 65_536
 
     const val DEFAULT_SHOPIFY_API_VERSION = "2025-01"
@@ -70,6 +74,20 @@ enum class CheckStatus {
     BASELINE,
     INCONCLUSIVE,
     SUSPICIOUS
+}
+
+enum class FindingSeverity(val weight: Int) {
+    INFO(0),
+    LOW(1),
+    MEDIUM(3),
+    HIGH(6),
+    CRITICAL(10)
+}
+
+enum class ConfidenceLevel {
+    LOW,
+    MEDIUM,
+    HIGH
 }
 
 enum class ApprovalDecision {
@@ -201,7 +219,10 @@ data class CheckResult(
     val status: CheckStatus,
     val evidence: String,
     val timestampMs: Long = 0L,
-    val requestsUsed: Int = 0
+    val requestsUsed: Int = 0,
+    val severity: FindingSeverity = FindingSeverity.INFO,
+    val confidence: ConfidenceLevel = ConfidenceLevel.MEDIUM,
+    val falsePositiveNote: String = ""
 )
 
 data class AuditFinding(
@@ -210,7 +231,17 @@ data class AuditFinding(
     val status: CheckStatus,
     val evidence: String,
     val timestampMs: Long,
-    val category: String = "web"
+    val category: String = "web",
+    val severity: FindingSeverity = FindingSeverity.INFO,
+    val confidence: ConfidenceLevel = ConfidenceLevel.MEDIUM,
+    val falsePositiveNote: String = ""
+)
+
+data class AuditReportDiff(
+    val previousReportId: String,
+    val newFindings: List<AuditFinding>,
+    val resolvedFindings: List<AuditFinding>,
+    val unchangedFindings: List<AuditFinding>
 )
 
 data class AuditReport(
@@ -228,7 +259,8 @@ data class AuditReport(
     val findings: List<AuditFinding>,
     val advisoryNotes: List<String> = emptyList(),
     val omittedTestsNotice: List<String> = emptyList(),
-    val limitationsNotice: String = AuditConstants.CHROME_LIMITATION_NOTICE
+    val limitationsNotice: String = AuditConstants.CHROME_LIMITATION_NOTICE,
+    val severityScore: Int = 0
 )
 
 /**

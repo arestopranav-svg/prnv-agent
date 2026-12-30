@@ -100,12 +100,53 @@ object ScopeAuditRedactor {
         return false
     }
 
+    data class SecretPatternHit(
+        val patternName: String,
+        val redactedPreview: String
+    )
+
+    private val jsSecretPatterns: List<Pair<String, Regex>> = listOf(
+        "aws_access_key" to Regex("""\bAKIA[0-9A-Z]{16}\b"""),
+        "google_api_key" to Regex("""\bAIza[0-9A-Za-z\-_]{20,}\b"""),
+        "github_token" to Regex("""\b(?:ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b"""),
+        "slack_token" to Regex("""\bxox[baprs]-[0-9A-Za-z\-]{10,}\b"""),
+        "shopify_token" to Regex("""\bshp(?:at|ca|ss|pa|ui)_[A-Za-z0-9]{12,}\b"""),
+        "openai_or_openrouter_key" to Regex("""\bsk-(?:or-v1-)?[A-Za-z0-9\-_]{16,}\b"""),
+        "groq_api_key" to Regex("""\bgsk_[A-Za-z0-9]{16,}\b"""),
+        "private_key_block" to Regex("""-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----"""),
+        "jwt_literal" to Regex("""\beyJ[A-Za-z0-9_\-]{12,}\.[A-Za-z0-9_\-]{12,}\.[A-Za-z0-9_\-]{12,}\b""")
+    )
+
+    /**
+     * Scans bounded same-origin JS text for likely hardcoded secret patterns.
+     * NEVER returns raw matched secret strings — only the pattern name and a redacted marker.
+     */
+    fun scanJsSecrets(jsContent: String, maxHits: Int = 5): List<SecretPatternHit> {
+        if (jsContent.isBlank()) return emptyList()
+        val hits = mutableListOf<SecretPatternHit>()
+        val seen = mutableSetOf<String>()
+        for ((name, regex) in jsSecretPatterns) {
+            for (m in regex.findAll(jsContent)) {
+                val raw = m.value
+                val prefix = raw.take(4)
+                val preview = if (name == "private_key_block") "[redacted-pem-header]" else "$prefix***[redacted]"
+                val key = "$name:$prefix:${raw.length}"
+                if (seen.add(key)) {
+                    hits.add(SecretPatternHit(name, preview))
+                    if (hits.size >= maxHits) return hits
+                }
+            }
+        }
+        return hits
+    }
+
     /** Truncates and redacts a finding before storage, AI review, or export. */
     fun sanitizeFinding(finding: AuditFinding, extraSecrets: List<String> = emptyList()): AuditFinding =
         finding.copy(
             targetDomain = redact(finding.targetDomain, extraSecrets, maxChars = 128),
             checkName = redact(finding.checkName, extraSecrets, maxChars = 80),
             evidence = redact(finding.evidence, extraSecrets, maxChars = AuditConstants.MAX_EVIDENCE_CHARS),
-            category = finding.category.take(32)
+            category = finding.category.take(32),
+            falsePositiveNote = redact(finding.falsePositiveNote, extraSecrets, maxChars = 240)
         )
 }

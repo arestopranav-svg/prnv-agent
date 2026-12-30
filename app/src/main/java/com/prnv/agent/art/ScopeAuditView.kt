@@ -63,7 +63,7 @@ internal class ScopeAuditView(
     private val uiScope: CoroutineScope,
     private val onChecklistUpdate: (com.prnv.agent.core.SessionChecklistUiState) -> Unit,
     private val onBack: () -> Unit
-) : FrameLayout(context) {
+) : LinearLayout(context) {
 
     private val bgColor = 0xFF0A0A0D.toInt()
     private val cardFill = 0xCC17171C.toInt()
@@ -99,12 +99,14 @@ internal class ScopeAuditView(
     private val maxReqInput = inputField("40", number = true)
     private val allowPrivateCheck = CheckBox(context).apply {
         text = context.getString(R.string.audit_allow_private)
+        typeface = Typeface.SANS_SERIF
         setTextColor(textSecondary)
         textSize = 12.5f
         minimumHeight = context.dp(48)
     }
     private val authorizedCheck = CheckBox(context).apply {
         text = context.getString(R.string.audit_auth_confirm)
+        typeface = Typeface.SANS_SERIF
         setTextColor(textPrimary)
         textSize = 13f
         minimumHeight = context.dp(48)
@@ -140,6 +142,7 @@ internal class ScopeAuditView(
     private val subtitleView = TextView(context).apply {
         text = context.getString(R.string.audit_subtitle)
         textSize = 12f
+        typeface = Typeface.SANS_SERIF
         setTextColor(textSecondary)
         maxLines = 1
         ellipsize = TextUtils.TruncateAt.END
@@ -152,7 +155,7 @@ internal class ScopeAuditView(
 
     private val bodyContainer = LinearLayout(context).apply {
         orientation = LinearLayout.VERTICAL
-        setPadding(context.dp(16), context.dp(88), context.dp(16), context.dp(32))
+        setPadding(context.dp(16), context.dp(10), context.dp(16), context.dp(32))
     }
 
     private val profileSection = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
@@ -162,6 +165,7 @@ internal class ScopeAuditView(
     private val reportsListBox = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
     private val statusLabel = TextView(context).apply {
         textSize = 12.5f
+        typeface = Typeface.SANS_SERIF
         setTextColor(textSecondary)
         text = context.getString(R.string.audit_status_idle)
     }
@@ -208,24 +212,24 @@ internal class ScopeAuditView(
     }
 
     init {
+        orientation = VERTICAL
         setBackgroundColor(bgColor)
         buildProfileSection()
         buildRunSection()
         buildReportsSection()
         buildTabs()
 
-        bodyContainer.addView(profileSection)
-        bodyContainer.addView(runSection)
-        bodyContainer.addView(reportsSection)
-        scrollView.addView(bodyContainer, LayoutParams(MATCH_PARENT, WRAP_CONTENT))
-        addView(scrollView, LayoutParams(MATCH_PARENT, MATCH_PARENT))
         addView(
             topBar,
             LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
-                gravity = Gravity.TOP
-                setMargins(context.dp(14), context.dp(14), context.dp(14), 0)
+                setMargins(context.dp(14), context.dp(10), context.dp(14), context.dp(6))
             }
         )
+        bodyContainer.addView(profileSection)
+        bodyContainer.addView(runSection)
+        bodyContainer.addView(reportsSection)
+        scrollView.addView(bodyContainer, FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+        addView(scrollView, LayoutParams(MATCH_PARENT, 0, 1f))
 
         loadFromStorage()
         selectTab(Tab.PROFILE)
@@ -644,13 +648,21 @@ internal class ScopeAuditView(
             return
         }
         val fmt = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US)
-        reports.forEach { report ->
+        reports.forEachIndexed { idx, report ->
+            val previousSameTarget = reports.drop(idx + 1).firstOrNull {
+                it.targetDomain.equals(report.targetDomain, ignoreCase = true)
+            }
+            val diff = previousSameTarget?.let { AuditReportCodec.diffReports(it, report) }
+            val score = if (report.severityScore > 0) report.severityScore else AuditReportCodec.computeSeverityScore(report.findings)
             val card = cardContainer().apply {
                 addView(sectionTitle("${report.programName.ifEmpty { report.targetDomain }} (${report.findings.size} findings)"))
-                addView(mutedBody("${report.targetDomain} • ${fmt.format(Date(report.createdAtMs))} • ${report.totalRequestsSent} req"))
+                addView(mutedBody("${report.targetDomain} • ${fmt.format(Date(report.createdAtMs))} • ${report.totalRequestsSent} req • Score $score"))
                 addView(mutedBody(report.decision))
+                if (diff != null) {
+                    addView(mutedBody("Diff vs previous: +${diff.newFindings.size} new, ${diff.resolvedFindings.size} resolved, ${diff.unchangedFindings.size} unchanged"))
+                }
                 if (report.haltedReason.isNotBlank()) addView(mutedBody("Note: ${report.haltedReason}"))
-                report.findings.take(12).forEach { f ->
+                report.findings.take(20).forEach { f ->
                     val color = when (f.status) {
                         CheckStatus.SAFE -> doneGreen
                         CheckStatus.BASELINE -> textSecondary
@@ -658,11 +670,21 @@ internal class ScopeAuditView(
                         CheckStatus.INCONCLUSIVE -> errCoral
                     }
                     addView(TextView(context).apply {
-                        text = "[${f.status.name}] ${f.checkName}: ${f.evidence}"
+                        text = "[${f.status.name} | ${f.severity.name} | ${f.confidence.name}] ${f.checkName}: ${f.evidence}"
+                        typeface = Typeface.SANS_SERIF
                         textSize = 11.5f
                         setTextColor(color)
                         setPadding(0, context.dp(4), 0, 0)
                     })
+                    if (f.falsePositiveNote.isNotBlank()) {
+                        addView(TextView(context).apply {
+                            text = "Note: ${f.falsePositiveNote}"
+                            typeface = Typeface.SANS_SERIF
+                            textSize = 10.5f
+                            setTextColor(textSecondary)
+                            setPadding(context.dp(8), 0, 0, context.dp(2))
+                        })
+                    }
                 }
                 if (report.advisoryNotes.isNotEmpty()) {
                     addView(fieldLabel("Advisory AI Notes"))
@@ -677,6 +699,18 @@ internal class ScopeAuditView(
                         )
                         addView(
                             chipButton("Share JSON", accentBlue) { shareReport(AuditReportCodec.toJson(report).toString(2), "application/json", report.targetDomain) },
+                            LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f)
+                        )
+                    },
+                    LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(10) }
+                )
+                addView(
+                    LinearLayout(context).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        addView(
+                            chipButton("Share H1 Draft", doneGreen) {
+                                shareReport(AuditReportCodec.toHackerOneDraft(report, diff), "text/markdown", report.targetDomain)
+                            },
                             LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginEnd = context.dp(6) }
                         )
                         addView(
@@ -687,7 +721,7 @@ internal class ScopeAuditView(
                             LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f)
                         )
                     },
-                    LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(10) }
+                    LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(6) }
                 )
             }
             reportsListBox.addView(card, cardLayoutParams())
@@ -731,6 +765,7 @@ internal class ScopeAuditView(
 
     private fun fieldLabel(textStr: String) = TextView(context).apply {
         text = textStr
+        typeface = Typeface.SANS_SERIF
         textSize = 11.5f
         setTextColor(textSecondary)
         setPadding(0, context.dp(8), 0, context.dp(2))
@@ -738,6 +773,7 @@ internal class ScopeAuditView(
 
     private fun mutedBody(textStr: String) = TextView(context).apply {
         text = textStr
+        typeface = Typeface.SANS_SERIF
         textSize = 12f
         setTextColor(textSecondary)
         setPadding(0, context.dp(2), 0, context.dp(2))
@@ -756,6 +792,7 @@ internal class ScopeAuditView(
         secret: Boolean = false
     ) = EditText(context).apply {
         hint = hintText
+        typeface = Typeface.SANS_SERIF
         setHintTextColor(0xFF686872.toInt())
         setTextColor(textPrimary)
         textSize = 13f

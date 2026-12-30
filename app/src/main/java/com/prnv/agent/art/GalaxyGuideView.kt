@@ -203,7 +203,7 @@ internal class GalaxyGuideView @JvmOverloads constructor(
         if (step == 0) {
             highlight(308f, 6f, 344f, 42f, 326f, 24f, phase)
         } else {
-            paint.typeface = Typeface.DEFAULT
+            paint.typeface = Typeface.SANS_SERIF
             paint.textSize = 15f
             val size = 15f * minOf(1f, 151f / paint.measureText(allow))
             paint.textSize = size
@@ -245,7 +245,7 @@ internal class GalaxyGuideView @JvmOverloads constructor(
     private fun Canvas.label(value: String, x: Float, cy: Float, size: Float = 17f,
                              color: Int = text, bold: Boolean = false) {
         paint.color = color
-        paint.typeface = if (bold) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
+        paint.typeface = if (bold) Typeface.create(Typeface.SANS_SERIF, 700, false) else Typeface.SANS_SERIF
         paint.textSize = size
         paint.getFontMetrics(metrics)
         drawText(value, x, cy - (metrics.ascent + metrics.descent) / 2, paint)

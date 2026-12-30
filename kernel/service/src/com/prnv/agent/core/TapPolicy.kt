@@ -413,6 +413,12 @@ internal object TapPolicy {
         maxRetries: Int = AgentConstants.TAP_MAX_RETRIES
     ): Boolean = result == VerifyResult.UNCHANGED && !isSideEffect && retryCount < maxRetries
 
+    /** True when [node] is a bare WebView container with no meaningful text or content description. */
+    fun isGenericWebViewNode(node: NodeInfo): Boolean {
+        if (!node.className.contains("WebView", ignoreCase = true)) return false
+        return node.label().trim().isEmpty()
+    }
+
     /**
      * Validates that a target still exists, is visible and enabled, matches expected label/role/position,
      * and is not ambiguous in [liveNodes] before tapping or retrying.
@@ -429,13 +435,20 @@ internal object TapPolicy {
                 return TargetValidation.Rejected("missing_node", "Target #$actionIndex is missing from the screen.")
             }
             if (fallbackCoord != null) {
-                val underPoint = liveNodes
+                val allUnderPoint = liveNodes
                     .filter { it.visible && it.bounds.contains(fallbackCoord.x, fallbackCoord.y) && (it.clickable || it.label().isNotBlank() || it.editable) }
+                val underPoint = allUnderPoint.filterNot { isGenericWebViewNode(it) }
                 if (underPoint.isEmpty()) {
-                    return if (hasWebView) {
-                        TargetValidation.Rejected("missing_from_tree", "Target element is missing from the accessibility tree.")
-                    } else {
-                        TargetValidation.Rejected("missing_target", "No accessible element found at tap point.")
+                    return when {
+                        allUnderPoint.isNotEmpty() ->
+                            TargetValidation.Rejected(
+                                "generic_webview",
+                                "Only a generic WebView element was found with no meaningful text, description, or clickable target."
+                            )
+                        hasWebView ->
+                            TargetValidation.Rejected("missing_from_tree", "Target element is missing from the accessibility tree.")
+                        else ->
+                            TargetValidation.Rejected("missing_target", "No accessible element found at tap point.")
                     }
                 }
                 val smallestArea = underPoint.minOf { it.bounds.area.coerceAtLeast(1L) }
@@ -450,6 +463,12 @@ internal object TapPolicy {
             return TargetValidation.Rejected("missing_target", "No target specified.")
         }
 
+        if (isGenericWebViewNode(expected)) {
+            return TargetValidation.Rejected(
+                "generic_webview",
+                "Refused to tap a generic WebView element with no meaningful text, description, or clickable target."
+            )
+        }
         if (!expected.visible) return TargetValidation.Rejected("not_visible", "Target element is not visible.")
         if (!expected.enabled) return TargetValidation.Rejected("disabled", "Target element is disabled.")
 
@@ -514,6 +533,12 @@ internal object TapPolicy {
             ranked[0]
         }
 
+        if (isGenericWebViewNode(chosen)) {
+            return TargetValidation.Rejected(
+                "generic_webview",
+                "Only a generic WebView element was found with no meaningful text, description, or clickable target."
+            )
+        }
         if (!chosen.visible) return TargetValidation.Rejected("not_visible", "Target element is not visible.")
         if (!chosen.enabled) return TargetValidation.Rejected("disabled", "Target element is disabled.")
         return TargetValidation.Valid(chosen)

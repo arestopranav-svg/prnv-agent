@@ -266,16 +266,19 @@ class Update6ScopeAuditTest {
         assertEquals(1, manualPlan.entries.size)
         assertEquals("MANUAL_CHECKLIST_ONLY", manualPlan.entries[0].module)
 
-        // Eligible generic web plans all 8 registered checks
+        // Eligible generic web plans all 19 registered read-only checks (8 original + 11 Update 6.1 Addendum)
         val okProfile = baseProfile()
         val okClass = ScopeAuditClassifier.classifyAndDecide(okProfile)
         assertTrue(okClass.isAutomationEligible)
         val okPlan = ScopeAuditClassifier.buildExecutionPlan(okProfile, okClass, false)
-        assertEquals(8, okPlan.entries.size)
+        assertEquals(19, okPlan.entries.size)
         assertEquals(
             listOf(
                 "https_redirect", "security_headers", "cookie_flags", "tls_certificate",
-                "cors_policy", "server_disclosure", "exposed_files", "security_txt"
+                "cors_policy", "server_disclosure", "exposed_files", "security_txt",
+                "robots_txt", "sitemap_xml", "http_options", "redirect_chain",
+                "mixed_content", "cache_headers", "csp_analysis", "clickjacking",
+                "source_maps", "js_secret_scan", "well_known_endpoints"
             ),
             CheckRegistry.names()
         )
@@ -345,7 +348,7 @@ class Update6ScopeAuditTest {
             assertEquals(CheckStatus.SUSPICIOUS, WebAuditChecks.check_cookie_flags("example.com", ctx2).status)
 
             val ctx3 = WebCheckContext(gate, ScopeAuditedHttpClient(gate, profile, FakeTransport({ RawHttpResponse(200, emptyMap()) }), clock), clock)
-            assertEquals(CheckStatus.INCONCLUSIVE, WebAuditChecks.check_cookie_flags("example.com", ctx3).status)
+            assertEquals(CheckStatus.BASELINE, WebAuditChecks.check_cookie_flags("example.com", ctx3).status)
         }
 
         // 4d. tls_certificate: SAFE, SUSPICIOUS, INCONCLUSIVE
@@ -616,7 +619,7 @@ class Update6ScopeAuditTest {
         assertNotNull(run1.resumeState)
         assertEquals(2, run1.resumeState!!.completedModules.size)
 
-        // Resume run: skips completed 2, asks fresh approval for remaining 6
+        // Resume run: skips completed 2, asks fresh approval for remaining 17
         val promptedSecond = mutableListOf<String>()
         val run2 = runner.execute(
             profile = profile,
@@ -628,9 +631,10 @@ class Update6ScopeAuditTest {
             registerNavigationLock = false
         )
         assertNull(run2.resumeState)
-        assertEquals(6, promptedSecond.size)
-        assertTrue(promptedSecond.none { it in run1.resumeState!!.completedModules })
-        assertEquals(8, run2.report.findings.size)
+        assertEquals(17, promptedSecond.size)
+        val priorCompleted = requireNotNull(run1.resumeState).completedModules
+        assertTrue(promptedSecond.none { it in priorCompleted })
+        assertEquals(19, run2.report.findings.size)
     }
 
     @Test

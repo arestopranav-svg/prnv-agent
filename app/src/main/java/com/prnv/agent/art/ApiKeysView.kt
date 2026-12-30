@@ -39,7 +39,7 @@ internal class ApiKeysView(
     private val onClearSlot: (provider: VaultProvider, index: Int) -> List<ApiKeySlot>,
     private val onToggleSlot: (provider: VaultProvider, index: Int, enabled: Boolean) -> List<ApiKeySlot>,
     private val onTestSlot: (slot: ApiKeySlot, callback: (ok: Boolean, message: String) -> Unit) -> Unit
-) : FrameLayout(context) {
+) : LinearLayout(context) {
     private val bgColor = 0xFF0A0A0D.toInt()
     private val cardFill = 0xCC17171C.toInt()
     private val fieldFill = 0xFF121215.toInt()
@@ -92,7 +92,7 @@ internal class ApiKeysView(
 
     private val contentCol = LinearLayout(context).apply {
         orientation = LinearLayout.VERTICAL
-        setPadding(context.dp(16), context.dp(84), context.dp(16), context.dp(28))
+        setPadding(context.dp(16), context.dp(10), context.dp(16), context.dp(28))
     }
 
     private val topBar = LinearLayout(context).apply {
@@ -137,6 +137,7 @@ internal class ApiKeysView(
     }
 
     init {
+        orientation = VERTICAL
         setBackgroundColor(bgColor)
         contentCol.addView(
             TextView(context).apply {
@@ -168,22 +169,17 @@ internal class ApiKeysView(
             }
         }
 
-        scrollView.addView(contentCol, MATCH_PARENT, WRAP_CONTENT)
-        addView(scrollView, LayoutParams(MATCH_PARENT, MATCH_PARENT))
         addView(
             topBar,
-            LayoutParams(MATCH_PARENT, WRAP_CONTENT, Gravity.TOP).apply {
+            LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
                 leftMargin = context.dp(10)
                 rightMargin = context.dp(10)
                 topMargin = context.dp(6)
+                bottomMargin = context.dp(6)
             }
         )
-        topBar.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
-            val topPad = if (topBar.height > 0) topBar.height + context.dp(14) else context.dp(84)
-            if (contentCol.paddingTop != topPad) {
-                contentCol.setPadding(context.dp(16), topPad, context.dp(16), context.dp(28))
-            }
-        }
+        scrollView.addView(contentCol, FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+        addView(scrollView, LayoutParams(MATCH_PARENT, 0, 1f))
     }
 
     override fun onAttachedToWindow() {
@@ -288,7 +284,7 @@ internal class ApiKeysView(
 
         val savedMaskLabel = TextView(context).apply {
             textSize = 12f
-            typeface = Typeface.MONOSPACE
+            typeface = Typeface.SANS_SERIF
             setTextColor(textSecondary)
             visibility = GONE
         }

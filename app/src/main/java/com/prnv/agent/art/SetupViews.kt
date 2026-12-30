@@ -510,7 +510,7 @@ internal class HomeView(
     private val onDiscardSession: () -> Unit,
     private val onClearSession: () -> Unit,
     options: (View) -> Unit
-) : FrameLayout(context) {
+) : LinearLayout(context) {
     private val bgColor = 0xFF0A0A0D.toInt()
     private val surfaceColor = 0xCC17171C.toInt()
     private val glassTopFill = 0xD1141418.toInt()
@@ -1254,10 +1254,9 @@ internal class HomeView(
 
     private val sessionContent = LinearLayout(context).apply {
         orientation = LinearLayout.VERTICAL
-        setPadding(context.dp(16), context.dp(76), context.dp(16), context.dp(106))
+        setPadding(context.dp(16), context.dp(10), context.dp(16), context.dp(16))
         addView(accessBanner, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = context.dp(10) })
         addView(noticeBanner, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = context.dp(10) })
-        addView(resumeBanner, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = context.dp(14) })
         addView(settingsPanel, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = context.dp(14) })
         addView(voiceCard, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = context.dp(12) })
         addView(questionCard, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = context.dp(12) })
@@ -1269,22 +1268,11 @@ internal class HomeView(
         addView(reportView, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = context.dp(12) })
     }
 
-    private fun syncScrollPaddingForBars() {
-        val topPad = if (topBarFloat.height > 0) topBarFloat.height + context.dp(14) else context.dp(78)
-        val botPad = if (composerDockFloat.height > 0) composerDockFloat.height + context.dp(16) else context.dp(108)
-        if (sessionContent.paddingTop != topPad || sessionContent.paddingBottom != botPad) {
-            sessionContent.setPadding(context.dp(16), topPad, context.dp(16), botPad)
-        }
-    }
-
     init {
+        orientation = VERTICAL
         setBackgroundColor(bgColor)
 
-        // Hero scrollable session area fills full height so content scrolls under frosted bars.
-        sessionScroll.addView(sessionContent, MATCH_PARENT, WRAP_CONTENT)
-        addView(sessionScroll, LayoutParams(MATCH_PARENT, MATCH_PARENT))
-
-        // Floating frosted top bar.
+        // Non-overlapping top bar reserving its own layout space.
         topBarFloat = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -1307,14 +1295,30 @@ internal class HomeView(
         }
         addView(
             topBarFloat,
-            LayoutParams(MATCH_PARENT, WRAP_CONTENT, Gravity.TOP).apply {
+            LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
                 leftMargin = context.dp(10)
                 rightMargin = context.dp(10)
                 topMargin = context.dp(6)
+                bottomMargin = context.dp(6)
             }
         )
 
-        // Floating frosted bottom pill composer.
+        // Dedicated non-overlapping slot for the resume banner above the scrollable chat/checklist.
+        addView(
+            resumeBanner,
+            LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
+                leftMargin = context.dp(16)
+                rightMargin = context.dp(16)
+                topMargin = context.dp(2)
+                bottomMargin = context.dp(8)
+            }
+        )
+
+        // Scrollable session area occupies only the remaining vertical space between header/banner and composer.
+        sessionScroll.addView(sessionContent, FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+        addView(sessionScroll, LayoutParams(MATCH_PARENT, 0, 1f))
+
+        // Non-overlapping bottom pill composer reserving its own layout space.
         val composerPill = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.BOTTOM
@@ -1336,15 +1340,13 @@ internal class HomeView(
         }
         addView(
             composerDockFloat,
-            LayoutParams(MATCH_PARENT, WRAP_CONTENT, Gravity.BOTTOM).apply {
+            LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
                 leftMargin = context.dp(12)
                 rightMargin = context.dp(12)
+                topMargin = context.dp(6)
                 bottomMargin = context.dp(10)
             }
         )
-
-        topBarFloat.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> syncScrollPaddingForBars() }
-        composerDockFloat.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> syncScrollPaddingForBars() }
 
         val watcher = object : TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit

@@ -91,7 +91,7 @@ internal class GlassPillButton(
         letterSpacing = 0f
         includeFontPadding = false
         gravity = Gravity.CENTER
-        typeface = Typeface.create(Typeface.DEFAULT, 600, false)
+        typeface = Typeface.create(Typeface.SANS_SERIF, 600, false)
         minimumHeight = (52f * density).roundToInt()
         setPadding(
             (16f * density).roundToInt(),
