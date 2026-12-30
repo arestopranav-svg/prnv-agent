@@ -8,7 +8,14 @@ import com.prnv.agent.core.audit.AuditConstants
 import com.prnv.agent.core.audit.AuditReport
 import com.prnv.agent.core.audit.AuditReportCodec
 import com.prnv.agent.core.audit.AuditResumeState
+import com.prnv.agent.core.audit.CheckpointCodec
+import com.prnv.agent.core.audit.MorningQueueItem
+import com.prnv.agent.core.audit.MorningQueueStatus
+import com.prnv.agent.core.audit.NightEnvelope
+import com.prnv.agent.core.audit.PermissionTier
 import com.prnv.agent.core.audit.ProgramProfile
+import com.prnv.agent.core.audit.ScopeEntry
+import com.prnv.agent.core.audit.ScopeGate
 import com.prnv.agent.core.audit.ShopifyTestCredentials
 import org.json.JSONArray
 import org.json.JSONObject
@@ -33,18 +40,31 @@ class ScopeAuditStorage(context: Context) {
     private val profilePrefs = appContext.getSharedPreferences(PROFILE_PREFS, Context.MODE_PRIVATE)
     private val shopifyPrefs = appContext.getSharedPreferences(SHOPIFY_PREFS, Context.MODE_PRIVATE)
     private val resumePrefs = appContext.getSharedPreferences(RESUME_PREFS, Context.MODE_PRIVATE)
+    private val envelopePrefs = appContext.getSharedPreferences(ENVELOPE_PREFS, Context.MODE_PRIVATE)
+    private val queuePrefs = appContext.getSharedPreferences(QUEUE_PREFS, Context.MODE_PRIVATE)
     private val reportsDir = File(appContext.filesDir, REPORTS_DIR_NAME).apply { mkdirs() }
+    private val checkpointFile = File(appContext.filesDir, CHECKPOINT_FILE_NAME)
 
     @Synchronized
     fun loadProfile(): ProgramProfile {
         val raw = profilePrefs.getString(KEY_PROFILE_JSON, null) ?: return ProgramProfile()
         return runCatching {
             val o = JSONObject(raw)
+            val domains = jsonArrayToList(o.optJSONArray("inScopeDomains"))
+            val parsedEntries = o.optJSONArray("scopeEntries")?.let { arr ->
+                (0 until arr.length()).mapNotNull { i ->
+                    val eo = arr.optJSONObject(i) ?: return@mapNotNull null
+                    val pat = eo.optString("pattern").trim()
+                    if (pat.isEmpty()) null else ScopeEntry(pat, eo.optBoolean("includeApex", true))
+                }
+            }.orEmpty()
+            val effectiveDomains = if (domains.isNotEmpty()) domains else parsedEntries.map { it.pattern }
+            val effectiveEntries = if (parsedEntries.isNotEmpty()) parsedEntries else effectiveDomains.map { ScopeEntry(it, true) }
             ProgramProfile(
                 programName = o.optString("programName"),
                 platformUsername = o.optString("platformUsername"),
                 targetUrl = o.optString("targetUrl"),
-                inScopeDomains = jsonArrayToList(o.optJSONArray("inScopeDomains")),
+                inScopeDomains = effectiveDomains,
                 excludedDomains = jsonArrayToList(o.optJSONArray("excludedDomains")),
                 allowedPorts = o.optJSONArray("allowedPorts")?.let { arr ->
                     (0 until arr.length()).map { arr.optInt(it) }.filter { it in 1..65535 }
@@ -55,19 +75,38 @@ class ScopeAuditStorage(context: Context) {
                 minRequestIntervalMs = o.optLong("minRequestIntervalMs", AuditConstants.DEFAULT_RATE_LIMIT_MS),
                 maxRequestsPerRun = o.optInt("maxRequestsPerRun", AuditConstants.DEFAULT_MAX_REQUESTS_PER_RUN),
                 authorizedByUser = o.optBoolean("authorizedByUser", false),
-                shopifyModeEnabled = o.optBoolean("shopifyModeEnabled", false)
+                shopifyModeEnabled = o.optBoolean("shopifyModeEnabled", false),
+                scopeEntries = effectiveEntries,
+                redirectApprovedHosts = jsonArrayToList(o.optJSONArray("redirectApprovedHosts")),
+                shopifyCheckoutHosts = jsonArrayToList(o.optJSONArray("shopifyCheckoutHosts")),
+                profileVersion = o.optInt("profileVersion", 1).coerceAtLeast(1),
+                maxParallelChecks = o.optInt("maxParallelChecks", AuditConstants.DEFAULT_MAX_PARALLEL_CHECKS)
+                    .coerceIn(1, AuditConstants.MAX_PARALLEL_CHECKS),
+                moduleStuckTimeoutMs = o.optLong("moduleStuckTimeoutMs", AuditConstants.DEFAULT_MODULE_STUCK_TIMEOUT_MS)
             )
         }.getOrDefault(ProgramProfile())
     }
 
     @Synchronized
     fun saveProfile(profile: ProgramProfile): Boolean {
+        val previous = loadProfile()
+        val prevDigestNoVer = previous.copy(profileVersion = 1).profileDigest()
+        val nextDigestNoVer = profile.copy(profileVersion = 1).profileDigest()
+        val changed = prevDigestNoVer != nextDigestNoVer
+        val newVersion = if (changed) previous.profileVersion + 1 else previous.profileVersion
+        val normalizedEntries = profile.effectiveScopeEntries()
+        val entriesJson = JSONArray(normalizedEntries.map { e ->
+            JSONObject().put("pattern", e.pattern).put("includeApex", e.includeApex)
+        })
         val o = JSONObject()
             .put("programName", profile.programName.trim().take(120))
             .put("platformUsername", profile.platformUsername.trim().take(80))
             .put("targetUrl", profile.targetUrl.trim().take(300))
-            .put("inScopeDomains", JSONArray(profile.inScopeDomains.map { it.trim() }.filter { it.isNotEmpty() }))
+            .put("inScopeDomains", JSONArray(normalizedEntries.map { it.pattern }))
+            .put("scopeEntries", entriesJson)
             .put("excludedDomains", JSONArray(profile.excludedDomains.map { it.trim() }.filter { it.isNotEmpty() }))
+            .put("redirectApprovedHosts", JSONArray(profile.redirectApprovedHosts.map { it.trim() }.filter { it.isNotEmpty() }))
+            .put("shopifyCheckoutHosts", JSONArray(profile.shopifyCheckoutHosts.map { it.trim() }.filter { it.isNotEmpty() }))
             .put("allowedPorts", JSONArray(profile.allowedPorts.filter { it in 1..65535 }.ifEmpty { listOf(80, 443) }))
             .put("allowListedPrivateTargets", profile.allowListedPrivateTargets)
             .put("automationRulesText", profile.automationRulesText.trim().take(1_200))
@@ -76,7 +115,15 @@ class ScopeAuditStorage(context: Context) {
             .put("maxRequestsPerRun", profile.effectiveMaxRequests())
             .put("authorizedByUser", profile.authorizedByUser)
             .put("shopifyModeEnabled", profile.shopifyModeEnabled)
-        return profilePrefs.edit().putString(KEY_PROFILE_JSON, o.toString()).commit()
+            .put("profileVersion", newVersion)
+            .put("maxParallelChecks", profile.effectiveMaxParallelChecks())
+            .put("moduleStuckTimeoutMs", profile.effectiveModuleStuckTimeoutMs())
+        val saved = profilePrefs.edit().putString(KEY_PROFILE_JSON, o.toString()).commit()
+        if (saved && changed) {
+            // Any profile change immediately cancels any active Night Envelope.
+            cancelNightEnvelope()
+        }
+        return saved
     }
 
     /** Loads Shopify test credentials encrypted under its own Keystore alias (never API Vault). */
@@ -128,18 +175,174 @@ class ScopeAuditStorage(context: Context) {
     fun clearShopifyCredentials(): Boolean =
         shopifyPrefs.edit().remove(KEY_SHOPIFY_CIPHER).commit()
 
+    /**
+     * Loads the latest checkpoint atomically. If corrupt, deletes it safely and returns
+     * [CheckpointCodec.DecodeResult.Corrupt] with a user-facing message.
+     */
+    @Synchronized
+    fun loadCheckpointResult(): CheckpointCodec.DecodeResult {
+        val raw = if (checkpointFile.exists()) {
+            runCatching { checkpointFile.readText(Charsets.UTF_8) }.getOrNull()
+        } else {
+            resumePrefs.getString(KEY_RESUME_JSON, null)
+        }
+        val res = CheckpointCodec.decodeWithStatus(raw)
+        if (res is CheckpointCodec.DecodeResult.Corrupt) {
+            runCatching { checkpointFile.delete() }
+            resumePrefs.edit().remove(KEY_RESUME_JSON).commit()
+        }
+        return res
+    }
+
     @Synchronized
     fun loadResumeState(): AuditResumeState? =
-        AuditReportCodec.decodeResume(resumePrefs.getString(KEY_RESUME_JSON, null))
+        (loadCheckpointResult() as? CheckpointCodec.DecodeResult.Ok)?.state
 
     @Synchronized
     fun saveResumeState(state: AuditResumeState?, extraSecrets: List<String> = emptyList()): Boolean {
         return if (state == null) {
+            runCatching { checkpointFile.delete() }
             resumePrefs.edit().remove(KEY_RESUME_JSON).commit()
         } else {
-            val encoded = AuditReportCodec.encodeResume(state, extraSecrets)
-            resumePrefs.edit().putString(KEY_RESUME_JSON, encoded).commit()
+            val encoded = CheckpointCodec.encode(state, extraSecrets)
+            val tmpFile = File(appContext.filesDir, "$CHECKPOINT_FILE_NAME.tmp")
+            val fileOk = runCatching {
+                tmpFile.writeText(encoded, Charsets.UTF_8)
+                if (!tmpFile.renameTo(checkpointFile)) {
+                    tmpFile.copyTo(checkpointFile, overwrite = true)
+                    tmpFile.delete()
+                }
+                true
+            }.getOrElse {
+                runCatching { tmpFile.delete() }
+                false
+            }
+            val prefOk = resumePrefs.edit().putString(KEY_RESUME_JSON, encoded).commit()
+            fileOk || prefOk
         }
+    }
+
+    @Synchronized
+    fun loadNightEnvelope(): NightEnvelope? {
+        val raw = envelopePrefs.getString(KEY_ENVELOPE_JSON, null) ?: return null
+        return runCatching {
+            val o = JSONObject(raw)
+            NightEnvelope(
+                id = o.optString("id"),
+                programName = o.optString("programName"),
+                profileDigest = o.optString("profileDigest"),
+                allowedScopeSubset = jsonArrayToList(o.optJSONArray("allowedScopeSubset")),
+                maxRequests = o.optInt("maxRequests", AuditConstants.DEFAULT_MAX_REQUESTS_PER_RUN),
+                startTimeMs = o.optLong("startTimeMs", 0L),
+                endTimeMs = o.optLong("endTimeMs", 0L),
+                confirmedByUser = o.optBoolean("confirmedByUser", false),
+                cancelled = o.optBoolean("cancelled", false)
+            )
+        }.getOrNull()
+    }
+
+    @Synchronized
+    fun saveNightEnvelope(envelope: NightEnvelope?): Boolean {
+        if (envelope == null) return envelopePrefs.edit().remove(KEY_ENVELOPE_JSON).commit()
+        val o = JSONObject()
+            .put("id", envelope.id)
+            .put("programName", envelope.programName)
+            .put("profileDigest", envelope.profileDigest)
+            .put("allowedScopeSubset", JSONArray(envelope.allowedScopeSubset))
+            .put("maxRequests", envelope.maxRequests)
+            .put("startTimeMs", envelope.startTimeMs)
+            .put("endTimeMs", envelope.endTimeMs)
+            .put("confirmedByUser", envelope.confirmedByUser)
+            .put("cancelled", envelope.cancelled)
+        return envelopePrefs.edit().putString(KEY_ENVELOPE_JSON, o.toString()).commit()
+    }
+
+    @Synchronized
+    fun cancelNightEnvelope(): Boolean {
+        val cur = loadNightEnvelope() ?: return true
+        return saveNightEnvelope(cur.copy(cancelled = true))
+    }
+
+    @Synchronized
+    fun loadMorningQueue(): List<MorningQueueItem> {
+        val raw = queuePrefs.getString(KEY_QUEUE_JSON, null) ?: return emptyList()
+        return runCatching {
+            val arr = JSONArray(raw)
+            (0 until minOf(arr.length(), AuditConstants.MAX_MORNING_QUEUE_ITEMS)).mapNotNull { i ->
+                val o = arr.optJSONObject(i) ?: return@mapNotNull null
+                MorningQueueItem(
+                    id = o.optString("id"),
+                    programName = o.optString("programName"),
+                    profileDigest = o.optString("profileDigest"),
+                    module = o.optString("module"),
+                    target = o.optString("target"),
+                    tier = runCatching { PermissionTier.valueOf(o.optString("tier")) }.getOrDefault(PermissionTier.CRITICAL),
+                    reason = o.optString("reason"),
+                    createdAtMs = o.optLong("createdAtMs", 0L),
+                    status = runCatching { MorningQueueStatus.valueOf(o.optString("status")) }.getOrDefault(MorningQueueStatus.PENDING),
+                    resolutionNote = o.optString("resolutionNote")
+                )
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    @Synchronized
+    fun addMorningQueueItem(item: MorningQueueItem): Boolean {
+        val list = loadMorningQueue().toMutableList()
+        if (list.any { it.module == item.module && it.target == item.target && it.status == MorningQueueStatus.PENDING }) {
+            return true
+        }
+        list.add(0, item)
+        return persistMorningQueue(list.take(AuditConstants.MAX_MORNING_QUEUE_ITEMS))
+    }
+
+    /**
+     * Approves a pending morning-queue item ONLY after rechecking scope against the current profile.
+     * Waiting never auto-approves any item.
+     */
+    @Synchronized
+    fun approveMorningQueueItem(itemId: String, profile: ProgramProfile): MorningQueueItem? {
+        val list = loadMorningQueue().toMutableList()
+        val idx = list.indexOfFirst { it.id == itemId }
+        if (idx < 0) return null
+        val cur = list[idx]
+        val gate = ScopeGate(profile)
+        val updated = when (val d = gate.checkUrl(cur.target)) {
+            is ScopeGate.Decision.Allowed -> cur.copy(
+                status = MorningQueueStatus.APPROVED,
+                resolutionNote = "Approved by user after scope recheck."
+            )
+            is ScopeGate.Decision.Blocked -> cur.copy(
+                status = MorningQueueStatus.BLOCKED_SCOPE,
+                resolutionNote = "Scope recheck blocked: ${d.reason}"
+            )
+        }
+        list[idx] = updated
+        persistMorningQueue(list)
+        return updated
+    }
+
+    @Synchronized
+    fun dismissMorningQueueItem(itemId: String): Boolean {
+        val list = loadMorningQueue().filterNot { it.id == itemId }
+        return persistMorningQueue(list)
+    }
+
+    private fun persistMorningQueue(items: List<MorningQueueItem>): Boolean {
+        val arr = JSONArray(items.map { item ->
+            JSONObject()
+                .put("id", item.id)
+                .put("programName", item.programName)
+                .put("profileDigest", item.profileDigest)
+                .put("module", item.module)
+                .put("target", item.target)
+                .put("tier", item.tier.name)
+                .put("reason", item.reason)
+                .put("createdAtMs", item.createdAtMs)
+                .put("status", item.status.name)
+                .put("resolutionNote", item.resolutionNote)
+        })
+        return queuePrefs.edit().putString(KEY_QUEUE_JSON, arr.toString()).commit()
     }
 
     @Synchronized
@@ -258,9 +461,14 @@ class ScopeAuditStorage(context: Context) {
         private const val PROFILE_PREFS = "scope_audit_profile"
         private const val SHOPIFY_PREFS = "scope_audit_shopify_creds"
         private const val RESUME_PREFS = "scope_audit_resume"
+        private const val ENVELOPE_PREFS = "scope_audit_night_envelope"
+        private const val QUEUE_PREFS = "scope_audit_morning_queue"
         private const val REPORTS_DIR_NAME = "scope_audit_reports"
+        private const val CHECKPOINT_FILE_NAME = "scope_audit_checkpoint.json"
         private const val KEY_PROFILE_JSON = "profile_v1"
         private const val KEY_SHOPIFY_CIPHER = "shopify_creds_cipher_v1"
         private const val KEY_RESUME_JSON = "resume_v1"
+        private const val KEY_ENVELOPE_JSON = "envelope_v1"
+        private const val KEY_QUEUE_JSON = "queue_v1"
     }
 }

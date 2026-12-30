@@ -35,9 +35,10 @@ class WebCheckContext(
         val sourceMapHeader: String
     )
 
-    private val httpsCache = mutableMapOf<String, CachedHttpsResponse>()
-    private val htmlCache = mutableMapOf<String, CachedHtmlResponse>()
-    private val jsCache = mutableMapOf<String, CachedJsResponse?>()
+    private val httpsCache = java.util.concurrent.ConcurrentHashMap<String, CachedHttpsResponse>()
+    private val htmlCache = java.util.concurrent.ConcurrentHashMap<String, CachedHtmlResponse>()
+    private val jsCache = java.util.concurrent.ConcurrentHashMap<String, CachedJsResponse>()
+    private val jsNullMisses = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
 
     fun fetchHttpsOnce(normalizedHost: String): CachedHttpsResponse {
         httpsCache[normalizedHost]?.let { return it }
@@ -67,7 +68,7 @@ class WebCheckContext(
             is AuditedHttpOutcome.BudgetExceeded -> CachedHttpsResponse(null, emptyMap(), emptyList(), outcome.reason)
             is AuditedHttpOutcome.Failure -> CachedHttpsResponse(null, emptyMap(), emptyList(), outcome.reason)
         }
-        httpsCache[normalizedHost] = entry
+        if (entry.error == null) httpsCache[normalizedHost] = entry
         return entry
     }
 
@@ -90,13 +91,14 @@ class WebCheckContext(
             is AuditedHttpOutcome.BudgetExceeded -> CachedHtmlResponse(null, "", outcome.reason)
             is AuditedHttpOutcome.Failure -> CachedHtmlResponse(null, "", outcome.reason)
         }
-        htmlCache[normalizedHost] = entry
+        if (entry.error == null) htmlCache[normalizedHost] = entry
         return entry
     }
 
     /** Fetches a same-origin JS file once (strictly bounded at [AuditConstants.MAX_JS_FILE_BYTES]). */
     fun fetchJsOnce(jsUrl: String): CachedJsResponse? {
-        if (jsCache.containsKey(jsUrl)) return jsCache[jsUrl]
+        jsCache[jsUrl]?.let { return it }
+        if (jsUrl in jsNullMisses) return null
         val outcome = httpClient.execute(
             HttpRequestSpec(
                 method = "GET",
@@ -110,7 +112,12 @@ class WebCheckContext(
             val mapHdr = outcome.header("SourceMap") ?: outcome.header("X-SourceMap") ?: ""
             CachedJsResponse(outcome.body, mapHdr.trim())
         } else null
-        jsCache[jsUrl] = entry
+        if (entry != null) {
+            jsCache[jsUrl] = entry
+        } else if (outcome is AuditedHttpOutcome.Ok) {
+            // Only cache non-200 HTTP responses, never transient network failures.
+            jsNullMisses.add(jsUrl)
+        }
         return entry
     }
 
@@ -118,6 +125,7 @@ class WebCheckContext(
         httpsCache.clear()
         htmlCache.clear()
         jsCache.clear()
+        jsNullMisses.clear()
     }
 }
 

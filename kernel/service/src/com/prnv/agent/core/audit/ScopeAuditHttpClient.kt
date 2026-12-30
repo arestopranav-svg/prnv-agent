@@ -14,6 +14,9 @@ import java.security.cert.X509Certificate
 import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
 import java.util.Locale
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 import javax.net.ssl.HttpsURLConnection
 import javax.net.ssl.SSLException
 import javax.net.ssl.SSLPeerUnverifiedException
@@ -281,122 +284,226 @@ class RealAuditTransport : AuditTransport {
 
 /**
  * The ONE HTTP/TLS client for all Scope-Audit Engine requests.
- * Enforces ScopeGate on every request + every redirect hop + DNS resolution + TLS handshake,
- * global rate limiting (default 1 req/s), 429 Retry-After obeying, bounded run request budget,
- * custom User-Agent containing platform username, and immediate Set-Cookie value stripping.
+ * Update 7 guarantees:
+ * - Enforces ScopeGate on every request + every redirect hop + DNS resolution + TLS handshake.
+ * - Single shared rate limiter & global 429/Retry-After backoff across ALL parallel workers.
+ * - Reserves request budget atomically BEFORE sending (counts redirects & retries).
+ * - Enforces optional NightEnvelope window/budget/profileDigest before every send.
+ * - Single-flight per-run cache keyed by (method, normalized URL preserving query, relevant headers):
+ *   simultaneous identical requests send ONCE; caches 200..599; never caches network failures;
+ *   rechecks ScopeGate before following cached redirects.
+ * - Strips credentials/cookies/Authorization headers when redirecting to a different host.
+ * - Records sanitized [RequestLedgerEntry] items (zero tokens/cookies).
  */
 class ScopeAuditedHttpClient(
     private val scopeGate: ScopeGate,
     private val profile: ProgramProfile,
     private val transport: AuditTransport = RealAuditTransport(),
     private val clock: AuditClock = SystemAuditClock,
-    private val extraSecretsProvider: () -> List<String> = { emptyList() }
+    private val extraSecretsProvider: () -> List<String> = { emptyList() },
+    private val stopFlag: AtomicBoolean = AtomicBoolean(false),
+    private val nightEnvelope: NightEnvelope? = null,
+    private val waitObserver: ((Boolean) -> Unit)? = null
 ) {
+    private data class CacheKey(
+        val method: String,
+        val normalizedUrl: String,
+        val relevantHeaders: String,
+        val bodyHash: Int
+    )
+
+    private data class CachedHttpEntry(
+        val statusCode: Int,
+        val safeHeaders: Map<String, List<String>>,
+        val body: String,
+        val cookies: List<CookieFlagMeta>,
+        val requestedMaxBodyBytes: Int,
+        val mayBeTruncated: Boolean
+    )
+
+    private sealed class SingleFlightResult {
+        data class Hit(val entry: CachedHttpEntry, val fromCache: Boolean, val requestsUsed: Int) : SingleFlightResult()
+        data class BudgetExceeded(val reason: String, val requestsUsed: Int) : SingleFlightResult()
+        data class Failure(val reason: String, val requestsUsed: Int) : SingleFlightResult()
+    }
+
+    private val rateLock = Any()
     private var lastRequestAtMs: Long = -1L
+    private var backoffUntilMs: Long = 0L
     private var totalRequestsSent: Int = 0
     private val minIntervalMs: Long = profile.effectiveIntervalMs()
-    private val maxBudget: Int = profile.effectiveMaxRequests()
+    private val maxBudget: Int = if (nightEnvelope != null) {
+        nightEnvelope.maxRequests.coerceAtMost(profile.effectiveMaxRequests())
+    } else {
+        profile.effectiveMaxRequests()
+    }
     private val userAgent: String = profile.userAgent()
 
-    @Synchronized
-    fun requestsSentCount(): Int = totalRequestsSent
+    private val cacheLock = Any()
+    private val responseCache = ConcurrentHashMap<CacheKey, CompletableFuture<SingleFlightResult>>()
+    private val ledger = mutableListOf<RequestLedgerEntry>()
 
-    @Synchronized
-    fun remainingBudget(): Int = (maxBudget - totalRequestsSent).coerceAtLeast(0)
+    fun requestsSentCount(): Int = synchronized(rateLock) { totalRequestsSent }
+
+    fun remainingBudget(): Int = synchronized(rateLock) { (maxBudget - totalRequestsSent).coerceAtLeast(0) }
+
+    fun exportRateLimitSnapshot(): RateLimitSnapshot = synchronized(rateLock) {
+        RateLimitSnapshot(lastRequestAtMs = lastRequestAtMs, backoffUntilMs = backoffUntilMs)
+    }
+
+    fun importRateLimitSnapshot(snapshot: RateLimitSnapshot?) {
+        if (snapshot == null) return
+        synchronized(rateLock) {
+            if (snapshot.lastRequestAtMs > lastRequestAtMs) lastRequestAtMs = snapshot.lastRequestAtMs
+            if (snapshot.backoffUntilMs > backoffUntilMs) backoffUntilMs = snapshot.backoffUntilMs
+        }
+    }
+
+    fun importInitialBudgetUsed(used: Int) {
+        if (used <= 0) return
+        synchronized(rateLock) {
+            totalRequestsSent = maxOf(totalRequestsSent, used)
+        }
+    }
+
+    fun exportLedger(): List<RequestLedgerEntry> = synchronized(ledger) { ledger.toList() }
+
+    fun importLedger(entries: List<RequestLedgerEntry>) {
+        synchronized(ledger) {
+            ledger.clear()
+            ledger.addAll(entries.takeLast(AuditConstants.MAX_REQUEST_LEDGER_ENTRIES))
+        }
+    }
+
+    fun clearCache() {
+        synchronized(cacheLock) { responseCache.clear() }
+    }
+
+    private fun recordLedger(method: String, url: String, statusCode: Int, cached: Boolean) {
+        val entry = RequestLedgerEntry(
+            method = method,
+            safeUrl = ScopeAuditRedactor.safeUrlForLog(url),
+            statusCode = statusCode,
+            cached = cached,
+            timestampMs = clock.nowMs()
+        )
+        synchronized(ledger) {
+            if (ledger.size >= AuditConstants.MAX_REQUEST_LEDGER_ENTRIES) ledger.removeAt(0)
+            ledger.add(entry)
+        }
+    }
 
     /** Only GET, OPTIONS, and read-only POST (for GraphQL queries) are permitted. */
-    fun execute(spec: HttpRequestSpec): AuditedHttpOutcome {
+    fun execute(
+        spec: HttpRequestSpec,
+        cancelFlag: AtomicBoolean? = null
+    ): AuditedHttpOutcome {
         val method = spec.method.uppercase(Locale.US)
         if (method != "GET" && method != "POST" && method != "OPTIONS") {
             return AuditedHttpOutcome.Blocked("Method '$method' is blocked by read-only policy.")
         }
 
         var currentUrl = spec.url.trim()
+        var currentHeaders = LinkedHashMap<String, String>().apply {
+            for ((k, v) in spec.headers) {
+                if (!k.equals("User-Agent", ignoreCase = true) && !k.equals("Host", ignoreCase = true)) {
+                    this[k] = v
+                }
+            }
+            this["User-Agent"] = userAgent
+        }
+        var previousHost: String? = null
         val collectedCookies = mutableListOf<CookieFlagMeta>()
         val seenCookies = mutableSetOf<CookieFlagMeta>()
         var usedHere = 0
-        val maxHops = if (spec.followRedirects) spec.maxRedirects.coerceIn(0, AuditConstants.MAX_REDIRECTS) else 0
+        val maxHops = if (spec.followRedirects) {
+            spec.maxRedirects.coerceIn(0, AuditConstants.MAX_REDIRECT_HOPS_LIMIT)
+        } else 0
 
         for (hop in 0..maxHops) {
-            val gateDecision = scopeGate.checkUrl(currentUrl, requireHttps = spec.requireHttps)
+            if (isCancelled(cancelFlag)) {
+                return AuditedHttpOutcome.Failure("Request cancelled.", usedHere)
+            }
+            val gateDecision = if (hop == 0) {
+                scopeGate.checkUrl(currentUrl, requireHttps = spec.requireHttps)
+            } else {
+                scopeGate.checkRedirectTarget(currentUrl, requireHttps = spec.requireHttps)
+            }
             if (gateDecision is ScopeGate.Decision.Blocked) {
                 return AuditedHttpOutcome.Blocked(gateDecision.reason, usedHere)
             }
             val allowed = gateDecision as ScopeGate.Decision.Allowed
 
-            // DNS rebinding guard before opening socket
+            // Never forward credentials, cookies, or auth headers to a different host.
+            if (previousHost != null && previousHost != allowed.normalizedHost) {
+                currentHeaders = stripCrossHostSensitiveHeaders(currentHeaders)
+            }
+            previousHost = allowed.normalizedHost
+
+            // DNS rebinding guard before opening socket (or using cached entry).
             val dnsBlock = scopeGate.checkResolvedAddresses(allowed.normalizedHost, allowed.isExplicitPrivateIp)
             if (dnsBlock is ScopeGate.Decision.Blocked) {
                 return AuditedHttpOutcome.Blocked(dnsBlock.reason, usedHere)
             }
 
-            val headers = LinkedHashMap<String, String>()
-            for ((k, v) in spec.headers) {
-                if (!k.equals("User-Agent", ignoreCase = true) && !k.equals("Host", ignoreCase = true)) {
-                    headers[k] = v
-                }
-            }
-            headers["User-Agent"] = userAgent
-
-            var response: RawHttpResponse? = null
-            var lastFailure: String? = null
-            for (attempt in 0..AuditConstants.MAX_RATE_LIMIT_RETRIES) {
-                if (!consumeBudgetAndPace()) {
-                    return AuditedHttpOutcome.BudgetExceeded(
-                        "Request budget reached ($maxBudget max requests per run).",
-                        usedHere
-                    )
-                }
-                usedHere++
-                response = try {
-                    transport.execute(
-                        method = method,
-                        url = currentUrl,
-                        headers = headers,
-                        body = if (method == "POST") spec.body else null,
-                        timeoutMs = spec.timeoutMs,
-                        maxBodyBytes = spec.maxBodyBytes
-                    )
-                } catch (e: Exception) {
-                    lastFailure = formatError(e, spec.timeoutMs)
-                    break
-                }
-                if (response.statusCode == 429 && attempt < AuditConstants.MAX_RATE_LIMIT_RETRIES) {
-                    val waitMs = parseRetryAfterMs(response.header("Retry-After"))
-                        ?: (minIntervalMs * (attempt + 2))
-                    clock.sleepMs(waitMs.coerceIn(minIntervalMs, AuditConstants.MAX_RETRY_AFTER_MS))
-                    continue
-                }
-                break
+            // Never send POST bodies to redirect-only or checkout hosts.
+            if (allowed.isRedirectOnly && method == "POST") {
+                return AuditedHttpOutcome.Blocked("POST is blocked on follow-only host '${allowed.normalizedHost}'.", usedHere)
             }
 
-            if (response == null) {
-                return AuditedHttpOutcome.Failure(lastFailure ?: "Request failed.", usedHere)
+            val reqKey = CacheKey(
+                method = method,
+                normalizedUrl = normalizeUrlForCache(currentUrl),
+                relevantHeaders = canonicalRelevantHeaders(currentHeaders),
+                bodyHash = if (method == "POST") spec.body.orEmpty().hashCode() else 0
+            )
+
+            val flightOutcome = fetchSingleFlight(
+                key = reqKey,
+                method = method,
+                url = currentUrl,
+                headers = LinkedHashMap(currentHeaders),
+                body = if (method == "POST") spec.body else null,
+                timeoutMs = spec.timeoutMs,
+                maxBodyBytes = spec.maxBodyBytes,
+                cancelFlag = cancelFlag
+            )
+            val entry: CachedHttpEntry
+            when (flightOutcome) {
+                is SingleFlightResult.BudgetExceeded -> {
+                    usedHere += flightOutcome.requestsUsed
+                    return AuditedHttpOutcome.BudgetExceeded(flightOutcome.reason, usedHere)
+                }
+                is SingleFlightResult.Failure -> {
+                    usedHere += flightOutcome.requestsUsed
+                    return AuditedHttpOutcome.Failure(flightOutcome.reason, usedHere)
+                }
+                is SingleFlightResult.Hit -> {
+                    usedHere += flightOutcome.requestsUsed
+                    entry = flightOutcome.entry
+                    recordLedger(method, currentUrl, entry.statusCode, cached = flightOutcome.fromCache)
+                }
             }
 
-            // Immediately strip raw cookie values and retain only name + flags.
-            val rawSetCookies = response.headerValues("Set-Cookie")
-            for (meta in parseSetCookieMetadata(rawSetCookies)) {
+            for (meta in entry.cookies) {
                 if (seenCookies.add(meta)) collectedCookies.add(meta)
             }
-            val safeHeaders = response.headers.entries
-                .filterNot { it.key.equals("set-cookie", ignoreCase = true) }
-                .associate { it.key.lowercase(Locale.US) to it.value }
-
-            val status = response.statusCode
+            val status = entry.statusCode
             val isRedirect = status in setOf(301, 302, 303, 307, 308)
             if (!spec.followRedirects || !isRedirect) {
                 return AuditedHttpOutcome.Ok(
                     finalUrl = currentUrl,
                     statusCode = status,
-                    headers = safeHeaders,
-                    body = response.body,
+                    headers = entry.safeHeaders,
+                    body = entry.body,
                     cookies = collectedCookies.toList(),
                     requestsUsed = usedHere
                 )
             }
 
-            val location = response.header("Location")?.trim().orEmpty()
+            val location = entry.safeHeaders.entries
+                .firstOrNull { it.key.equals("location", ignoreCase = true) }
+                ?.value?.firstOrNull()?.trim().orEmpty()
             if (location.isEmpty()) {
                 return AuditedHttpOutcome.Failure("HTTP $status redirect missing Location header.", usedHere)
             }
@@ -406,10 +513,12 @@ class ScopeAuditedHttpClient(
                     usedHere
                 )
             }
+            // Always recheck scope before following a redirect (including cached redirects!).
             val (nextUrl, redirectDecision) = scopeGate.checkRedirect(
                 currentUrl = currentUrl,
                 location = location,
-                requireHttps = spec.requireHttps
+                requireHttps = spec.requireHttps,
+                allowApprovedRedirectHosts = true
             )
             if (nextUrl == null || redirectDecision is ScopeGate.Decision.Blocked) {
                 val why = (redirectDecision as? ScopeGate.Decision.Blocked)?.reason ?: "Blocked redirect."
@@ -420,12 +529,142 @@ class ScopeAuditedHttpClient(
         return AuditedHttpOutcome.Failure("No response received.", usedHere)
     }
 
+    private fun fetchSingleFlight(
+        key: CacheKey,
+        method: String,
+        url: String,
+        headers: Map<String, String>,
+        body: String?,
+        timeoutMs: Int,
+        maxBodyBytes: Int,
+        cancelFlag: AtomicBoolean?
+    ): SingleFlightResult {
+        var existing: CompletableFuture<SingleFlightResult>?
+        var created: CompletableFuture<SingleFlightResult>? = null
+        synchronized(cacheLock) {
+            val found = responseCache[key]
+            existing = if (found != null && found.isDone) {
+                val doneVal = runCatching { found.get() }.getOrNull()
+                if (doneVal is SingleFlightResult.Hit && doneVal.entry.mayBeTruncated && maxBodyBytes > doneVal.entry.requestedMaxBodyBytes) {
+                    responseCache.remove(key, found)
+                    null
+                } else {
+                    found
+                }
+            } else {
+                found
+            }
+            if (existing == null) {
+                val fresh = CompletableFuture<SingleFlightResult>()
+                created = fresh
+                responseCache[key] = fresh
+            }
+        }
+
+        val waitTarget = existing
+        if (waitTarget != null) {
+            val res = try {
+                waitTarget.get()
+            } catch (e: Exception) {
+                return SingleFlightResult.Failure(formatError(e, timeoutMs), 0)
+            }
+            return when (res) {
+                is SingleFlightResult.Hit -> {
+                    if (res.entry.mayBeTruncated && maxBodyBytes > res.entry.requestedMaxBodyBytes) {
+                        // Rare race: simultaneous larger request after smaller completed — fetch again.
+                        return fetchSingleFlight(key, method, url, headers, body, timeoutMs, maxBodyBytes, cancelFlag)
+                    }
+                    SingleFlightResult.Hit(res.entry, fromCache = true, requestsUsed = 0)
+                }
+                else -> res
+            }
+        }
+
+        val mine = created!!
+        var usedHere = 0
+        var response: RawHttpResponse? = null
+        var lastFailure: String? = null
+        var budgetError: String? = null
+
+        for (attempt in 0..AuditConstants.MAX_RATE_LIMIT_RETRIES) {
+            val pace = reserveBudgetAndPace(cancelFlag)
+            if (pace is PaceResult.Denied) {
+                if (pace.isBudgetOrEnvelope) budgetError = pace.reason else lastFailure = pace.reason
+                break
+            }
+            usedHere++
+            response = try {
+                transport.execute(
+                    method = method,
+                    url = url,
+                    headers = headers,
+                    body = body,
+                    timeoutMs = timeoutMs,
+                    maxBodyBytes = maxBodyBytes
+                )
+            } catch (e: Exception) {
+                lastFailure = formatError(e, timeoutMs)
+                break
+            }
+            if (response.statusCode == 429 && attempt < AuditConstants.MAX_RATE_LIMIT_RETRIES) {
+                val retryMs = parseRetryAfterMs(response.header("Retry-After"), clock.nowMs())
+                    ?: (minIntervalMs * (attempt + 2))
+                val clamped = retryMs.coerceIn(minIntervalMs, AuditConstants.MAX_RETRY_AFTER_MS)
+                // Global 429 backoff shared across ALL parallel workers.
+                registerGlobalBackoff(clamped)
+                continue
+            }
+            break
+        }
+
+        if (budgetError != null) {
+            val out = SingleFlightResult.BudgetExceeded(budgetError, usedHere)
+            synchronized(cacheLock) { responseCache.remove(key, mine) }
+            mine.complete(out)
+            return out
+        }
+        if (response == null) {
+            val out = SingleFlightResult.Failure(lastFailure ?: "Request failed.", usedHere)
+            // Do NOT cache network failures/timeouts so retries can execute cleanly.
+            synchronized(cacheLock) { responseCache.remove(key, mine) }
+            mine.complete(out)
+            return out
+        }
+
+        val rawSetCookies = response.headerValues("Set-Cookie")
+        val cookies = parseSetCookieMetadata(rawSetCookies).distinct()
+        val safeHeaders = response.headers.entries
+            .filterNot { it.key.equals("set-cookie", ignoreCase = true) }
+            .associate { it.key.lowercase(Locale.US) to it.value }
+        val mayBeTruncated = maxBodyBytes >= 0 && response.body.toByteArray(Charsets.UTF_8).size >= maxBodyBytes && maxBodyBytes < AuditConstants.MAX_HTML_BYTES
+        val entry = CachedHttpEntry(
+            statusCode = response.statusCode,
+            safeHeaders = safeHeaders,
+            body = response.body,
+            cookies = cookies,
+            requestedMaxBodyBytes = maxBodyBytes,
+            mayBeTruncated = mayBeTruncated
+        )
+        val result = SingleFlightResult.Hit(entry, fromCache = false, requestsUsed = usedHere)
+        if (response.statusCode in 200..599) {
+            mine.complete(result)
+        } else {
+            synchronized(cacheLock) { responseCache.remove(key, mine) }
+            mine.complete(result)
+        }
+        return result
+    }
+
     /**
      * Headers-only plain HTTP GET used strictly for checking HTTP->HTTPS redirect on the exact
      * ScopeGate-approved host. Enforces ScopeGate, DNS rebinding guard, rate limit, budget,
      * custom User-Agent, zero body read, and NO redirect following.
      */
-    fun httpGetHeadersOnly(url: String, timeoutMs: Int = AuditConstants.REQUEST_TIMEOUT_MS): AuditedHttpOutcome {
+    fun httpGetHeadersOnly(
+        url: String,
+        timeoutMs: Int = AuditConstants.REQUEST_TIMEOUT_MS,
+        cancelFlag: AtomicBoolean? = null
+    ): AuditedHttpOutcome {
         val trimmed = url.trim()
         val gateDecision = scopeGate.checkUrl(trimmed, requireHttps = false)
         if (gateDecision is ScopeGate.Decision.Blocked) {
@@ -445,8 +684,13 @@ class ScopeAuditedHttpClient(
             val q = u.rawQuery?.let { "?$it" }.orEmpty()
             p + q
         }.getOrDefault("/")
-        if (!consumeBudgetAndPace()) {
-            return AuditedHttpOutcome.BudgetExceeded("Request budget reached ($maxBudget max requests per run).", 0)
+        val pace = reserveBudgetAndPace(cancelFlag)
+        if (pace is PaceResult.Denied) {
+            return if (pace.isBudgetOrEnvelope) {
+                AuditedHttpOutcome.BudgetExceeded(pace.reason, 0)
+            } else {
+                AuditedHttpOutcome.Failure(pace.reason, 0)
+            }
         }
         val response = try {
             transport.rawHttpGetHeadersOnly(
@@ -459,6 +703,7 @@ class ScopeAuditedHttpClient(
         } catch (e: Exception) {
             return AuditedHttpOutcome.Failure(formatError(e, timeoutMs), 1)
         }
+        recordLedger("GET", trimmed, response.statusCode, cached = false)
         val safeHeaders = response.headers.entries
             .filterNot { it.key.equals("set-cookie", ignoreCase = true) }
             .associate { it.key.lowercase(Locale.US) to it.value }
@@ -472,7 +717,12 @@ class ScopeAuditedHttpClient(
         )
     }
 
-    fun inspectTls(rawHost: String, port: Int = 443, timeoutMs: Int = AuditConstants.REQUEST_TIMEOUT_MS): AuditedTlsOutcome {
+    fun inspectTls(
+        rawHost: String,
+        port: Int = 443,
+        timeoutMs: Int = AuditConstants.REQUEST_TIMEOUT_MS,
+        cancelFlag: AtomicBoolean? = null
+    ): AuditedTlsOutcome {
         val gateDecision = scopeGate.checkHost(rawHost, scheme = "https", port = port)
         if (gateDecision is ScopeGate.Decision.Blocked) {
             return AuditedTlsOutcome.Blocked(gateDecision.reason)
@@ -482,29 +732,82 @@ class ScopeAuditedHttpClient(
         if (dnsBlock is ScopeGate.Decision.Blocked) {
             return AuditedTlsOutcome.Blocked(dnsBlock.reason)
         }
-        if (!consumeBudgetAndPace()) {
-            return AuditedTlsOutcome.BudgetExceeded("Request budget reached ($maxBudget max requests per run).")
+        val pace = reserveBudgetAndPace(cancelFlag)
+        if (pace is PaceResult.Denied) {
+            return if (pace.isBudgetOrEnvelope) {
+                AuditedTlsOutcome.BudgetExceeded(pace.reason)
+            } else {
+                AuditedTlsOutcome.Failure(pace.reason)
+            }
         }
         return try {
             val info = transport.inspectTls(allowed.normalizedHost, allowed.port, timeoutMs)
+            recordLedger("TLS", "https://${allowed.normalizedHost}:${allowed.port}", 200, cached = false)
             AuditedTlsOutcome.Ok(info, requestsUsed = 1)
         } catch (e: Exception) {
             AuditedTlsOutcome.Failure(formatError(e, timeoutMs))
         }
     }
 
-    @Synchronized
-    private fun consumeBudgetAndPace(): Boolean {
-        if (totalRequestsSent >= maxBudget) return false
-        val now = clock.nowMs()
-        if (lastRequestAtMs >= 0L) {
-            val elapsed = now - lastRequestAtMs
-            val wait = minIntervalMs - elapsed
-            if (wait > 0L) clock.sleepMs(wait)
+    private sealed class PaceResult {
+        data object Granted : PaceResult()
+        data class Denied(val reason: String, val isBudgetOrEnvelope: Boolean) : PaceResult()
+    }
+
+    private fun isCancelled(cancelFlag: AtomicBoolean?): Boolean =
+        stopFlag.get() || (cancelFlag?.get() == true)
+
+    private fun registerGlobalBackoff(waitMs: Long) {
+        synchronized(rateLock) {
+            val candidate = clock.nowMs() + waitMs
+            if (candidate > backoffUntilMs) backoffUntilMs = candidate
         }
-        lastRequestAtMs = clock.nowMs()
-        totalRequestsSent++
-        return true
+    }
+
+    /**
+     * Atomically checks stop flag, Night Envelope window/digest, and reserves request budget
+     * BEFORE sending, while pacing all parallel workers through one rate limiter + 429 backoff.
+     */
+    private fun reserveBudgetAndPace(cancelFlag: AtomicBoolean?): PaceResult {
+        var enteredWait = false
+        try {
+            while (true) {
+                if (isCancelled(cancelFlag)) {
+                    return PaceResult.Denied("Request cancelled.", isBudgetOrEnvelope = false)
+                }
+                val sleepNeeded: Long
+                synchronized(rateLock) {
+                    val now = clock.nowMs()
+                    if (nightEnvelope != null) {
+                        val envCheck = NightEnvelopeValidator.validate(nightEnvelope, profile, now, totalRequestsSent)
+                        if (envCheck is NightEnvelopeValidator.ValidationResult.Invalid) {
+                            return PaceResult.Denied(envCheck.reason, isBudgetOrEnvelope = true)
+                        }
+                    }
+                    if (totalRequestsSent >= maxBudget) {
+                        return PaceResult.Denied("Request budget reached ($maxBudget max requests per run).", isBudgetOrEnvelope = true)
+                    }
+                    val nextRateMs = if (lastRequestAtMs >= 0L) lastRequestAtMs + minIntervalMs else now
+                    val earliest = maxOf(nextRateMs, backoffUntilMs)
+                    if (now < earliest) {
+                        sleepNeeded = earliest - now
+                    } else {
+                        lastRequestAtMs = now
+                        totalRequestsSent++
+                        return PaceResult.Granted
+                    }
+                }
+                if (!enteredWait) {
+                    enteredWait = true
+                    waitObserver?.invoke(true)
+                }
+                clock.sleepMs(sleepNeeded)
+            }
+        } finally {
+            if (enteredWait) {
+                waitObserver?.invoke(false)
+            }
+        }
     }
 
     private fun formatError(e: Exception, timeoutMs: Int): String {
@@ -519,6 +822,51 @@ class ScopeAuditedHttpClient(
     }
 
     companion object {
+        private val crossHostSensitiveHeaders = setOf(
+            "authorization",
+            "proxy-authorization",
+            "cookie",
+            "x-shopify-access-token",
+            "x-api-key",
+            "x-auth-token"
+        )
+
+        private val cacheRelevantHeaders = setOf(
+            "origin",
+            "accept",
+            "authorization",
+            "x-shopify-access-token",
+            "content-type"
+        )
+
+        fun stripCrossHostSensitiveHeaders(headers: Map<String, String>): LinkedHashMap<String, String> {
+            val out = LinkedHashMap<String, String>()
+            for ((k, v) in headers) {
+                if (k.lowercase(Locale.US) !in crossHostSensitiveHeaders) {
+                    out[k] = v
+                }
+            }
+            return out
+        }
+
+        fun normalizeUrlForCache(rawUrl: String): String = runCatching {
+            val uri = URI(rawUrl.trim())
+            val scheme = uri.scheme?.lowercase(Locale.US).orEmpty()
+            val host = ScopeGate.normalizeHostname(uri.host.orEmpty()) ?: uri.host?.lowercase(Locale.US).orEmpty()
+            val defaultPort = if (scheme == "https") 443 else 80
+            val portSuffix = if (uri.port != -1 && uri.port != defaultPort) ":${uri.port}" else ""
+            val path = uri.rawPath.orEmpty().ifEmpty { "/" }
+            val query = uri.rawQuery?.let { "?$it" }.orEmpty()
+            "$scheme://$host$portSuffix$path$query"
+        }.getOrElse { rawUrl.trim() }
+
+        private fun canonicalRelevantHeaders(headers: Map<String, String>): String =
+            headers.entries
+                .filter { it.key.lowercase(Locale.US) in cacheRelevantHeaders }
+                .map { "${it.key.lowercase(Locale.US)}=${it.value.trim()}" }
+                .sorted()
+                .joinToString("&")
+
         fun parseRetryAfterMs(headerValue: String?, nowMs: Long = System.currentTimeMillis()): Long? {
             val raw = headerValue?.trim().orEmpty()
             if (raw.isEmpty()) return null

@@ -498,7 +498,7 @@ internal class GeminiClient {
             val historyText = if (previousActions.isEmpty()) "None" else previousActions.joinToString("\n") { "- $it" }
             return buildString {
                 appendLine("Rewrite the final report for the user command below using ONLY concrete details actually observed.")
-                appendLine("Reply in the SAME language as the user command (English, Hindi, or Hinglish).")
+                appendLine("Reply in English only.")
                 appendLine("User command: $command")
                 appendLine("Previous generic draft: $draftReport")
                 appendLine("Findings:")
@@ -754,7 +754,7 @@ Rules:
 - SAFETY: Set "risk" honestly ("delete", "pay", "install", or "none"). Ask confirmation ONLY before delete/remove/uninstall/clear data, pay/transfer/purchase/UPI/buy, install, or dangerous terminal commands. Do NOT set risk="pay" for normal messaging "Send".
 - NEVER type passwords, PINs, CVVs, or OTPs.
 - FINDINGS: Record at most 8 unique concrete names, captions, numbers, messages, prices, and results seen. Do NOT repeat already-recorded findings.
-- DONE REPORT: When calling "done", fill "report" with real observed details (NEVER just "Done" or "Screen visible") in the language of the user's command (English, Hindi, or Hinglish) using plain words and NO duplicate facts, raw coordinates, view IDs, bounds, or #indices:
+- DONE REPORT: When calling "done", fill "report" with real observed details (NEVER just "Done" or "Screen visible") in English only using plain words and NO duplicate facts, raw coordinates, view IDs, bounds, or #indices:
 RESULT: <actual answer/outcome>
 DETAILS SEEN: <up to 8 unique concrete items, names, numbers, captions>
 STEPS DONE: <short plain-word summary, no coordinates or indices>

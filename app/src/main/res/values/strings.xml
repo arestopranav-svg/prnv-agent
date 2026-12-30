@@ -19,7 +19,7 @@
     <string name="manual_widget">Touch and hold an empty spot on your Home screen, then choose Widgets → OLENTU → Start OLENTU.</string>
     <!-- The animation paints each dot independently. -->
     <string name="connecting" tools:ignore="TypographyEllipsis">Connecting...</string>
-    <string name="voice_greeting">"Bolo bbe"</string>
+    <string name="voice_greeting">"Listening"</string>
     <string name="working">Working</string>
     <string name="access">During a session, OLENTU takes screenshots, reads the focused window, taps, swipes and edits text on your behalf. Return to OLENTU or tap the notification to stop.</string>
     <string name="meet_anisha">Open the foil pouch to meet OLENTU</string>

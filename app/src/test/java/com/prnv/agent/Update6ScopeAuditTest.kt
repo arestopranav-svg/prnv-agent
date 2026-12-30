@@ -143,8 +143,20 @@ class Update6ScopeAuditTest {
 
         assertTrue(gate.checkUrl("https://EXAMPLE.COM./path") is ScopeGate.Decision.Allowed)
         assertTrue(gate.checkUrl("https://sub.app.example.com") is ScopeGate.Decision.Allowed)
-        // Wildcard *.app.example.com does NOT match app.example.com apex
-        assertTrue(gate.checkUrl("https://app.example.com") is ScopeGate.Decision.Blocked)
+        // Update 7: wildcard *.app.example.com defaults to includeApex = true (matches apex + subdomains)
+        assertTrue(gate.checkUrl("https://app.example.com") is ScopeGate.Decision.Allowed)
+        // Explicit includeApex = false blocks apex while still allowing subdomains
+        val noApexGate = ScopeGate(
+            baseProfile().copy(
+                scopeEntries = listOf(
+                    com.prnv.agent.core.audit.ScopeEntry("example.com", includeApex = true),
+                    com.prnv.agent.core.audit.ScopeEntry("*.app.example.com", includeApex = false)
+                )
+            ),
+            dnsResolver = publicDns
+        )
+        assertTrue(noApexGate.checkUrl("https://app.example.com") is ScopeGate.Decision.Blocked)
+        assertTrue(noApexGate.checkUrl("https://sub.app.example.com") is ScopeGate.Decision.Allowed)
         // Exclusions ALWAYS win
         assertTrue(gate.checkUrl("https://admin.app.example.com") is ScopeGate.Decision.Blocked)
         // Look-alikes blocked
@@ -243,7 +255,9 @@ class Update6ScopeAuditTest {
         val (sOut, _) = ScopeAuditClassifier.classifyScope("https://admin.example.com", "In-scope:\n*.example.com\nOut-of-scope:\nadmin.example.com")
         assertEquals(ScopeDecision.OUT_OF_SCOPE, sOut)
         val (sApex, _) = ScopeAuditClassifier.classifyScope("https://example.com", "*.example.com")
-        assertEquals(ScopeDecision.OUT_OF_SCOPE, sApex)
+        assertEquals(ScopeDecision.IN_SCOPE, sApex)
+        val (sApexOff, _) = ScopeAuditClassifier.classifyScope("https://example.com", "*.example.com", defaultIncludeApex = false)
+        assertEquals(ScopeDecision.OUT_OF_SCOPE, sApexOff)
         val (sUnk, _) = ScopeAuditClassifier.classifyScope("https://example.com", "")
         assertEquals(ScopeDecision.UNKNOWN, sUnk)
 

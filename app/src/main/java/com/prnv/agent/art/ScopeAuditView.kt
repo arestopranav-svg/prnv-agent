@@ -30,11 +30,17 @@ import com.prnv.agent.core.audit.AuditReport
 import com.prnv.agent.core.audit.AuditReportCodec
 import com.prnv.agent.core.audit.AuditResumeState
 import com.prnv.agent.core.audit.CheckStatus
+import com.prnv.agent.core.audit.CheckpointCodec
 import com.prnv.agent.core.audit.ExecutionPlan
+import com.prnv.agent.core.audit.MorningQueueStatus
+import com.prnv.agent.core.audit.NightEnvelope
+import com.prnv.agent.core.audit.NightEnvelopeValidator
 import com.prnv.agent.core.audit.ProgramProfile
+import com.prnv.agent.core.audit.RunMode
 import com.prnv.agent.core.audit.ScopeAuditAiGateway
 import com.prnv.agent.core.audit.ScopeAuditAiPipeline
 import com.prnv.agent.core.audit.ScopeAuditRunner
+import com.prnv.agent.core.audit.ScopeEntry
 import com.prnv.agent.core.audit.ShopifyAuditEngine
 import com.prnv.agent.core.audit.ShopifyTestCredentials
 import kotlinx.coroutines.CoroutineScope
@@ -44,7 +50,9 @@ import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.UUID
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
 /**
@@ -80,9 +88,11 @@ internal class ScopeAuditView(
 
     private val runner = ScopeAuditRunner()
     private var running = false
+    private var activeStopFlag = AtomicBoolean(false)
     private var activeTab = Tab.PROFILE
     private var latestPlan: ExecutionPlan? = null
     private var latestReport: AuditReport? = null
+    private val apexFlagsByPattern = LinkedHashMap<String, Boolean>()
 
     private enum class Tab { PROFILE, RUN, REPORTS }
 
@@ -91,12 +101,16 @@ internal class ScopeAuditView(
     private val usernameInput = inputField(context.getString(R.string.audit_username_hint))
     private val targetInput = inputField(context.getString(R.string.audit_target_hint))
     private val inScopeInput = inputField(context.getString(R.string.audit_in_scope_hint), multiLine = true)
+    private val apexSwitchesBox = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
     private val excludedInput = inputField(context.getString(R.string.audit_excluded_hint), multiLine = true)
+    private val redirectHostsInput = inputField("sso.example.org\ncdn.example.net", multiLine = true)
+    private val checkoutHostsInput = inputField("checkout.shopify.com\nshop.app", multiLine = true)
     private val portsInput = inputField("80, 443")
     private val rulesInput = inputField(context.getString(R.string.audit_rules_hint), multiLine = true)
     private val rewardInput = inputField(context.getString(R.string.audit_reward_hint))
     private val rateMsInput = inputField("1000", number = true)
     private val maxReqInput = inputField("40", number = true)
+    private val parallelWorkersInput = inputField("3", number = true)
     private val allowPrivateCheck = CheckBox(context).apply {
         text = context.getString(R.string.audit_allow_private)
         typeface = Typeface.SANS_SERIF
@@ -162,6 +176,16 @@ internal class ScopeAuditView(
     private val runSection = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
     private val reportsSection = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
     private val planBox = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
+    private val envelopeStatusLabel = TextView(context).apply {
+        textSize = 12f
+        typeface = Typeface.SANS_SERIF
+        setTextColor(textSecondary)
+        text = "No Night Envelope configured."
+    }
+    private val envelopeScopeInput = inputField("Subset of in-scope domains (one per line)", multiLine = true)
+    private val envelopeBudgetInput = inputField("20", number = true)
+    private val envelopeDurationMinInput = inputField("60", number = true)
+    private val morningQueueBox = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
     private val reportsListBox = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
     private val statusLabel = TextView(context).apply {
         textSize = 12.5f
@@ -278,8 +302,14 @@ internal class ScopeAuditView(
             addView(targetInput)
             addView(fieldLabel("In-scope domains (one per line)"))
             addView(inScopeInput)
+            addView(fieldLabel("Wildcard apex switches (on = include root domain)"))
+            addView(apexSwitchesBox)
             addView(fieldLabel("Excluded domains (always win, one per line)"))
             addView(excludedInput)
+            addView(fieldLabel("Approved redirect hosts (exact host, follow-only, one per line)"))
+            addView(redirectHostsInput)
+            addView(fieldLabel("Shopify checkout hosts (exact host, Shopify mode ON only)"))
+            addView(checkoutHostsInput)
             addView(fieldLabel("Allowed ports (comma-separated)"))
             addView(portsInput)
             addView(allowPrivateCheck)
@@ -290,8 +320,9 @@ internal class ScopeAuditView(
             addView(
                 LinearLayout(context).apply {
                     orientation = LinearLayout.HORIZONTAL
-                    addView(labeledColumn("Rate limit (ms)", rateMsInput), LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginEnd = context.dp(8) })
-                    addView(labeledColumn("Max requests/run", maxReqInput), LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+                    addView(labeledColumn("Rate limit (ms)", rateMsInput), LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginEnd = context.dp(6) })
+                    addView(labeledColumn("Max req/run", maxReqInput), LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginEnd = context.dp(6) })
+                    addView(labeledColumn("Parallel (1-4)", parallelWorkersInput), LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
                 },
                 LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(8) }
             )
@@ -372,10 +403,28 @@ internal class ScopeAuditView(
                 LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = context.dp(8) }
             )
             addView(
-                chipButton(context.getString(R.string.audit_resume_run), warnAmber) {
-                    val saved = storage.loadResumeState()
-                    if (saved == null) toast("No paused audit to resume.")
-                    else startRun(resumeState = saved)
+                LinearLayout(context).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    addView(
+                        chipButton(context.getString(R.string.audit_resume_run), warnAmber) {
+                            when (val res = storage.loadCheckpointResult()) {
+                                is CheckpointCodec.DecodeResult.Missing -> toast("No paused audit checkpoint to resume.")
+                                is CheckpointCodec.DecodeResult.Corrupt -> {
+                                    statusLabel.text = res.message
+                                    toast(res.message)
+                                }
+                                is CheckpointCodec.DecodeResult.Ok -> startRun(resumeState = res.state)
+                            }
+                        },
+                        LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginEnd = context.dp(6) }
+                    )
+                    addView(
+                        chipButton("Stop Run", errCoral) {
+                            activeStopFlag.set(true)
+                            statusLabel.text = "Stopping run…"
+                        },
+                        LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f)
+                    )
                 },
                 LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = context.dp(8) }
             )
@@ -384,6 +433,42 @@ internal class ScopeAuditView(
             )
         }
         runSection.addView(controlsCard, cardLayoutParams())
+
+        val envelopeCard = cardContainer().apply {
+            addView(sectionTitle("Night Envelope (Base Only — No Scheduler)"))
+            addView(mutedBody("Binds strictly to the saved profile version. Any profile edit cancels it. NORMAL checks only; MAJOR uses default-deny Boss; CRITICAL always queues."))
+            addView(envelopeStatusLabel, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(4) })
+            addView(fieldLabel("Scope subset (must be inside profile scope)"))
+            addView(envelopeScopeInput)
+            addView(
+                LinearLayout(context).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    addView(labeledColumn("Budget (max req)", envelopeBudgetInput), LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginEnd = context.dp(8) })
+                    addView(labeledColumn("Window (minutes)", envelopeDurationMinInput), LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+                },
+                LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(6) }
+            )
+            addView(
+                LinearLayout(context).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    addView(
+                        chipButton("Confirm Envelope", doneGreen) { confirmNightEnvelope() },
+                        LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginEnd = context.dp(6) }
+                    )
+                    addView(
+                        chipButton("Cancel Envelope", errCoral) {
+                            storage.cancelNightEnvelope()
+                            refreshEnvelopeStatus()
+                            toast("Night Envelope cancelled.")
+                        },
+                        LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f)
+                    )
+                },
+                LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(8) }
+            )
+        }
+        runSection.addView(envelopeCard, cardLayoutParams())
+        runSection.addView(morningQueueBox, cardLayoutParams())
         runSection.addView(planBox, cardLayoutParams())
     }
 
@@ -400,16 +485,22 @@ internal class ScopeAuditView(
 
     private fun loadFromStorage() {
         val p = storage.loadProfile()
+        apexFlagsByPattern.clear()
+        p.effectiveScopeEntries().forEach { apexFlagsByPattern[it.pattern.lowercase(Locale.US)] = it.includeApex }
         programInput.setText(p.programName)
         usernameInput.setText(p.platformUsername)
         targetInput.setText(p.targetUrl)
-        inScopeInput.setText(p.inScopeDomains.joinToString("\n"))
+        inScopeInput.setText(p.effectiveScopeEntries().joinToString("\n") { it.pattern })
+        rebuildApexSwitches()
         excludedInput.setText(p.excludedDomains.joinToString("\n"))
+        redirectHostsInput.setText(p.redirectApprovedHosts.joinToString("\n"))
+        checkoutHostsInput.setText(p.shopifyCheckoutHosts.joinToString("\n"))
         portsInput.setText(p.allowedPorts.joinToString(", "))
         rulesInput.setText(p.automationRulesText)
         rewardInput.setText(p.rewardInfoText)
         rateMsInput.setText(p.effectiveIntervalMs().toString())
         maxReqInput.setText(p.effectiveMaxRequests().toString())
+        parallelWorkersInput.setText(p.effectiveMaxParallelChecks().toString())
         allowPrivateCheck.isChecked = p.allowListedPrivateTargets
         authorizedCheck.isChecked = p.authorizedByUser
         shopifySwitch.isChecked = p.shopifyModeEnabled
@@ -422,12 +513,47 @@ internal class ScopeAuditView(
         shopApiVersionInput.setText(sc.apiVersion)
         shopExpectedScopesInput.setText(sc.expectedScopes.joinToString(", "))
         shopOwnConfirmCheck.isChecked = sc.ownTestStoreConfirmed
-        // Never pre-fill decrypted secrets into EditTexts; leave blank unless replacing.
         if (sc.storeAClientId.isNotBlank()) shopAClientIdInput.hint = "Saved (encrypted) — enter to replace"
         if (sc.storeAClientSecret.isNotBlank()) shopAClientSecretInput.hint = "Saved (encrypted) — enter to replace"
 
+        val cpResult = storage.loadCheckpointResult()
+        if (cpResult is CheckpointCodec.DecodeResult.Corrupt) {
+            statusLabel.text = cpResult.message
+        }
+        refreshEnvelopeStatus()
+        refreshMorningQueue()
         latestReport = storage.listReports().firstOrNull()
         refreshReportsList()
+    }
+
+    private fun rebuildApexSwitches() {
+        apexSwitchesBox.removeAllViews()
+        val wildcards = inScopeInput.text.toString().lineSequence()
+            .map { it.trim() }
+            .filter { it.startsWith("*.") }
+            .distinct()
+            .toList()
+        if (wildcards.isEmpty()) {
+            apexSwitchesBox.addView(mutedBody("No wildcard entries yet (add e.g. *.example.com)."))
+            return
+        }
+        wildcards.forEach { pat ->
+            val key = pat.lowercase(Locale.US)
+            val checked = apexFlagsByPattern[key] ?: true
+            val row = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                addView(mutedBody("$pat — include apex"), LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+                addView(Switch(context).apply {
+                    isChecked = checked
+                    contentDescription = "Include apex domain for $pat"
+                    minimumWidth = context.dp(48)
+                    minimumHeight = context.dp(48)
+                    setOnCheckedChangeListener { _, isOn -> apexFlagsByPattern[key] = isOn }
+                })
+            }
+            apexSwitchesBox.addView(row)
+        }
     }
 
     private fun readProfileFromForm(): ProgramProfile {
@@ -436,11 +562,16 @@ internal class ScopeAuditView(
             .mapNotNull { it.trim().toIntOrNull() }
             .filter { it in 1..65535 }
             .ifEmpty { listOf(80, 443) }
+        val inScopeLines = inScopeInput.text.toString().lineSequence().map { it.trim() }.filter { it.isNotEmpty() }.toList()
+        val entries = inScopeLines.map { line ->
+            val includeApex = if (line.startsWith("*.")) apexFlagsByPattern[line.lowercase(Locale.US)] ?: true else true
+            ScopeEntry(line, includeApex)
+        }
         return ProgramProfile(
             programName = programInput.text.toString().trim(),
             platformUsername = usernameInput.text.toString().trim(),
             targetUrl = targetInput.text.toString().trim(),
-            inScopeDomains = inScopeInput.text.toString().lineSequence().map { it.trim() }.filter { it.isNotEmpty() }.toList(),
+            inScopeDomains = inScopeLines,
             excludedDomains = excludedInput.text.toString().lineSequence().map { it.trim() }.filter { it.isNotEmpty() }.toList(),
             allowedPorts = ports,
             allowListedPrivateTargets = allowPrivateCheck.isChecked,
@@ -449,8 +580,107 @@ internal class ScopeAuditView(
             minRequestIntervalMs = rateMsInput.text.toString().trim().toLongOrNull() ?: AuditConstants.DEFAULT_RATE_LIMIT_MS,
             maxRequestsPerRun = maxReqInput.text.toString().trim().toIntOrNull() ?: AuditConstants.DEFAULT_MAX_REQUESTS_PER_RUN,
             authorizedByUser = authorizedCheck.isChecked,
-            shopifyModeEnabled = shopifySwitch.isChecked
+            shopifyModeEnabled = shopifySwitch.isChecked,
+            scopeEntries = entries,
+            redirectApprovedHosts = redirectHostsInput.text.toString().lineSequence().map { it.trim() }.filter { it.isNotEmpty() }.toList(),
+            shopifyCheckoutHosts = checkoutHostsInput.text.toString().lineSequence().map { it.trim() }.filter { it.isNotEmpty() }.toList(),
+            profileVersion = storage.loadProfile().profileVersion,
+            maxParallelChecks = (parallelWorkersInput.text.toString().trim().toIntOrNull() ?: AuditConstants.DEFAULT_MAX_PARALLEL_CHECKS)
+                .coerceIn(1, AuditConstants.MAX_PARALLEL_CHECKS)
         )
+    }
+
+    private fun confirmNightEnvelope() {
+        val profile = storage.loadProfile()
+        val errors = profile.validationErrors()
+        if (errors.isNotEmpty()) {
+            toast("Save a valid profile first: ${errors.first()}")
+            return
+        }
+        val subset = envelopeScopeInput.text.toString().lineSequence()
+            .map { it.trim() }.filter { it.isNotEmpty() }.toList()
+            .ifEmpty { profile.effectiveScopeEntries().map { it.pattern } }
+        val budget = (envelopeBudgetInput.text.toString().trim().toIntOrNull() ?: 20)
+            .coerceIn(1, profile.effectiveMaxRequests())
+        val durationMin = (envelopeDurationMinInput.text.toString().trim().toLongOrNull() ?: 60L).coerceIn(1L, 720L)
+        val now = System.currentTimeMillis()
+        val env = NightEnvelope(
+            id = "env_${UUID.randomUUID().toString().take(8)}",
+            programName = profile.programName,
+            profileDigest = profile.profileDigest(),
+            allowedScopeSubset = subset,
+            maxRequests = budget,
+            startTimeMs = now,
+            endTimeMs = now + durationMin * 60_000L,
+            confirmedByUser = true,
+            cancelled = false
+        )
+        when (val check = NightEnvelopeValidator.validate(env, profile, now, 0)) {
+            is NightEnvelopeValidator.ValidationResult.Invalid -> {
+                envelopeStatusLabel.text = "Rejected: ${check.reason}"
+                toast(check.reason)
+            }
+            is NightEnvelopeValidator.ValidationResult.Valid -> {
+                storage.saveNightEnvelope(check.envelope)
+                refreshEnvelopeStatus()
+                toast("Night Envelope confirmed (no scheduling started).")
+            }
+        }
+    }
+
+    private fun refreshEnvelopeStatus() {
+        val env = storage.loadNightEnvelope()
+        val profile = storage.loadProfile()
+        envelopeStatusLabel.text = if (env == null) {
+            "No Night Envelope configured."
+        } else {
+            val res = NightEnvelopeValidator.validate(env, profile, System.currentTimeMillis(), 0)
+            when (res) {
+                is NightEnvelopeValidator.ValidationResult.Valid ->
+                    "Active envelope (${env.id}) • max ${res.envelope.maxRequests} req • profile v${profile.profileVersion}"
+                is NightEnvelopeValidator.ValidationResult.Invalid ->
+                    "Inactive envelope: ${res.reason}"
+            }
+        }
+    }
+
+    private fun refreshMorningQueue() {
+        morningQueueBox.removeAllViews()
+        val items = storage.loadMorningQueue()
+        val card = cardContainer().apply {
+            addView(sectionTitle("Morning Queue (${items.size})"))
+            if (items.isEmpty()) {
+                addView(mutedBody("No queued MAJOR or CRITICAL items."))
+            } else {
+                items.take(10).forEach { item ->
+                    addView(mutedBody("[${item.status.name} | ${item.tier.name}] ${item.module} on ${item.target} — ${item.reason}"))
+                    if (item.status == MorningQueueStatus.PENDING) {
+                        addView(
+                            LinearLayout(context).apply {
+                                orientation = LinearLayout.HORIZONTAL
+                                addView(
+                                    chipButton("Approve (Recheck Scope)", doneGreen) {
+                                        val updated = storage.approveMorningQueueItem(item.id, storage.loadProfile())
+                                        toast(updated?.resolutionNote ?: "Item not found.")
+                                        refreshMorningQueue()
+                                    },
+                                    LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginEnd = context.dp(6) }
+                                )
+                                addView(
+                                    chipButton("Dismiss", errCoral) {
+                                        storage.dismissMorningQueueItem(item.id)
+                                        refreshMorningQueue()
+                                    },
+                                    LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f)
+                                )
+                            },
+                            LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = context.dp(6) }
+                        )
+                    }
+                }
+            }
+        }
+        morningQueueBox.addView(card)
     }
 
     private fun readShopifyCredsFromForm(): ShopifyTestCredentials {
@@ -472,6 +702,8 @@ internal class ScopeAuditView(
     private fun saveCurrentProfile() {
         val profile = readProfileFromForm()
         val okProfile = storage.saveProfile(profile)
+        rebuildApexSwitches()
+        refreshEnvelopeStatus()
         var okCreds = true
         if (profile.shopifyModeEnabled) {
             val creds = readShopifyCredsFromForm()
@@ -516,7 +748,7 @@ internal class ScopeAuditView(
             if (plan.entries.isNotEmpty()) {
                 addView(fieldLabel("Checklist Steps (${plan.entries.size})"))
                 plan.entries.forEachIndexed { idx, entry ->
-                    val line = "${idx + 1}. ${entry.module} — ${entry.requestTypes.joinToString(", ").ifEmpty { "manual" }} (~${entry.estimatedRequestCount} req)"
+                    val line = "${idx + 1}. [${entry.tier.name}] ${entry.module} — ${entry.requestTypes.joinToString(", ").ifEmpty { "manual" }} (~${entry.estimatedRequestCount} req)"
                     addView(mutedBody(line))
                 }
             }
@@ -538,26 +770,33 @@ internal class ScopeAuditView(
             storage.saveShopifyCredentials(creds)
         }
         storage.saveProfile(profile)
+        val savedProfile = storage.loadProfile()
         running = true
+        activeStopFlag = AtomicBoolean(false)
         statusLabel.text = if (resumeState != null) "Resuming audit (rechecking scope & approval)…" else "Starting audit (per-module approval required)…"
 
         uiScope.launch {
             try {
+                val secrets = creds?.secretValues().orEmpty()
                 val result = withContext(Dispatchers.IO) {
                     runner.execute(
-                        profile = profile,
+                        profile = savedProfile,
                         shopifyCreds = creds,
                         resumeFrom = resumeState,
                         approvalPrompt = { req -> promptApprovalBlocking(req) },
                         onProgress = { state -> onChecklistUpdate(state) },
-                        registerNavigationLock = true
+                        registerNavigationLock = true,
+                        runMode = RunMode.MANUAL,
+                        stopFlag = activeStopFlag,
+                        onCheckpoint = { cp -> storage.saveResumeState(cp, secrets) },
+                        onMorningQueueAdd = { item -> storage.addMorningQueueItem(item) }
                     )
                 }
                 latestPlan = result.plan
                 latestReport = result.report
-                val secrets = creds?.secretValues().orEmpty()
                 storage.saveReport(result.report, secrets)
                 storage.saveResumeState(result.resumeState, secrets)
+                refreshMorningQueue()
                 renderPlan(result.plan)
                 statusLabel.text = "Done: ${result.report.findings.size} finding(s), ${result.report.totalRequestsSent} req sent." +
                     if (result.report.haltedReason.isNotBlank()) " ${result.report.haltedReason}" else ""
@@ -577,7 +816,7 @@ internal class ScopeAuditView(
         val posted = post {
             val msg = buildString {
                 appendLine("Target: ${req.entry.target}")
-                appendLine("Check: ${req.entry.module}")
+                appendLine("Check: ${req.entry.module} [Tier: ${req.tier.name}]")
                 appendLine("Requests: ${req.entry.requestTypes.joinToString(", ").ifEmpty { "none" }} (~${req.entry.estimatedRequestCount})")
                 appendLine("Risky check: ${if (req.entry.risky) "Yes (extra caution)" else "No"}")
                 appendLine("Plan hash: ${req.planDigest.take(12)}")

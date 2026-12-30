@@ -75,7 +75,11 @@ object ScopeAuditClassifier {
         return ScopeGate.normalizeHostname(host).orEmpty()
     }
 
-    fun classifyScope(targetUrl: String, scopeText: String): Pair<ScopeDecision, String> {
+    fun classifyScope(
+        targetUrl: String,
+        scopeText: String,
+        defaultIncludeApex: Boolean = true
+    ): Pair<ScopeDecision, String> {
         val hostname = extractTargetHostname(targetUrl)
         if (hostname.isEmpty()) {
             return ScopeDecision.UNKNOWN to "Target URL does not contain a valid hostname."
@@ -89,13 +93,14 @@ object ScopeAuditClassifier {
         }
         for (pat in outPatterns) {
             val normPat = ScopeGate.normalizePattern(pat) ?: continue
-            if (ScopeGate.matchesWholeLabelPattern(hostname, normPat)) {
+            if (ScopeGate.matchesWholeLabelPattern(hostname, normPat, includeApex = true)) {
                 return ScopeDecision.OUT_OF_SCOPE to "Target '$hostname' matches out-of-scope pattern '$normPat'."
             }
         }
         for (pat in inPatterns) {
             val normPat = ScopeGate.normalizePattern(pat) ?: continue
-            if (ScopeGate.matchesWholeLabelPattern(hostname, normPat)) {
+            if (ScopeGate.isOverlyBroadWildcard(normPat)) continue
+            if (ScopeGate.matchesWholeLabelPattern(hostname, normPat, includeApex = defaultIncludeApex)) {
                 return ScopeDecision.IN_SCOPE to "Target '$hostname' matches in-scope pattern '$normPat'."
             }
         }
@@ -148,11 +153,37 @@ object ScopeAuditClassifier {
 
     fun classifyAndDecide(profile: ProgramProfile): ClassificationResult {
         val hostname = extractTargetHostname(profile.targetUrl)
-        val (scope, scopeReason) = classifyScope(profile.targetUrl, profile.toScopeText())
+        val scopeEntries = profile.effectiveScopeEntries()
+        val (scope, scopeReason) = if (hostname.isEmpty()) {
+            ScopeDecision.UNKNOWN to "Target URL does not contain a valid hostname."
+        } else if (scopeEntries.isEmpty() && profile.excludedDomains.isEmpty()) {
+            ScopeDecision.UNKNOWN to "Scope list is empty."
+        } else {
+            val excludedHit = profile.excludedDomains
+                .mapNotNull { ScopeGate.normalizePattern(it) }
+                .firstOrNull { ScopeGate.matchesWholeLabelPattern(hostname, it, includeApex = true) }
+            if (excludedHit != null) {
+                ScopeDecision.OUT_OF_SCOPE to "Target '$hostname' matches out-of-scope pattern '$excludedHit'."
+            } else {
+                val includedHit = scopeEntries.firstOrNull { entry ->
+                    val norm = ScopeGate.normalizePattern(entry.pattern) ?: return@firstOrNull false
+                    !ScopeGate.isOverlyBroadWildcard(norm) &&
+                        ScopeGate.matchesWholeLabelPattern(hostname, norm, includeApex = entry.includeApex)
+                }
+                when {
+                    includedHit != null -> ScopeDecision.IN_SCOPE to
+                        "Target '$hostname' matches in-scope pattern '${includedHit.pattern}' (includeApex=${includedHit.includeApex})."
+                    scopeEntries.isNotEmpty() -> ScopeDecision.OUT_OF_SCOPE to
+                        "Target '$hostname' did not match any listed in-scope domain/wildcard."
+                    else -> ScopeDecision.UNKNOWN to
+                        "Only out-of-scope entries found; cannot confirm target is in scope."
+                }
+            }
+        }
         val (automation, autoReason) = classifyAutomation(profile.automationRulesText)
         val (reward, rewardReason) = classifyReward(profile.rewardInfoText)
 
-        // Extra defense: verify through ScopeGate as well so private/local/IP/port rules always align.
+        // Extra defense: verify through ScopeGate as well so private/local/IP/port/broad-wildcard rules always align.
         val gateResult = if (hostname.isNotEmpty() && scope == ScopeDecision.IN_SCOPE) {
             val gate = ScopeGate(profile)
             gate.checkUrl(profile.targetUrl)
@@ -255,10 +286,11 @@ object ScopeAuditClassifier {
                             requestTypes = listOf("GET", "POST (read-only GraphQL query)"),
                             estimatedRequestCount = 18,
                             risky = true,
-                            reason = "Read-only Shopify Admin checks on your own test store(s). Write/delete/metafield mutations are omitted."
+                            reason = "Read-only Shopify Admin checks on your own test store(s). Write/delete/metafield mutations are omitted.",
+                            tier = PermissionTier.CRITICAL
                         )
                     )
-                    planReason = "1 read-only Shopify module planned (requires explicit approval)."
+                    planReason = "1 read-only Shopify module planned (CRITICAL tier; requires explicit manual approval)."
                 }
             }
             classification.isAutomationEligible && targetType == TargetType.GENERIC_WEB -> {
@@ -268,6 +300,7 @@ object ScopeAuditClassifier {
                 } else {
                     entries = webCheckNames.mapIndexed { idx, name ->
                         val spec = WebAuditCheckSpecs.forName(name)
+                        val tier = PermissionTierClassifier.classify(name, AuditModuleKind.WEB_CHECK)
                         PlanEntry(
                             id = "web_${idx + 1}_$name",
                             module = name,
@@ -275,8 +308,9 @@ object ScopeAuditClassifier {
                             target = classification.targetHostname,
                             requestTypes = spec.requestTypes,
                             estimatedRequestCount = spec.estimatedRequests,
-                            risky = spec.risky,
-                            reason = spec.summary
+                            risky = spec.risky || tier != PermissionTier.NORMAL,
+                            reason = spec.summary,
+                            tier = tier
                         )
                     }
                     planReason = "${entries.size} read-only web check(s) planned (not executed)."
@@ -309,17 +343,24 @@ object ScopeAuditClassifier {
         entries: List<PlanEntry>
     ): String {
         val canonical = buildString {
+            append(profile.profileVersion).append('|')
             append(profile.programName.trim()).append('|')
             append(profile.targetUrl.trim().lowercase(Locale.US)).append('|')
-            append(profile.inScopeDomains.sorted().joinToString(",")).append('|')
+            profile.effectiveScopeEntries()
+                .sortedWith(compareBy({ it.pattern.lowercase(Locale.US) }, { it.includeApex }))
+                .forEach { append(it.pattern.lowercase(Locale.US)).append(':').append(it.includeApex).append(',') }
+            append('|')
             append(profile.excludedDomains.sorted().joinToString(",")).append('|')
+            append(profile.redirectApprovedHosts.sorted().joinToString(",")).append('|')
+            append(profile.shopifyCheckoutHosts.sorted().joinToString(",")).append('|')
             append(profile.allowedPorts.sorted().joinToString(",")).append('|')
             append(profile.shopifyModeEnabled).append('|')
             append(targetType.name).append('|')
             append(decision).append('|')
             entries.forEach { e ->
                 append(e.id).append(':').append(e.module).append(':')
-                    .append(e.target).append(':').append(e.requestTypes.joinToString("+"))
+                    .append(e.target).append(':').append(e.tier.name).append(':')
+                    .append(e.requestTypes.joinToString("+"))
                     .append(':').append(e.estimatedRequestCount).append(';')
             }
         }

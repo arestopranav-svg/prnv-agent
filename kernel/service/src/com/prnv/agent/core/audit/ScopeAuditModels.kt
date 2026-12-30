@@ -7,6 +7,7 @@ package com.prnv.agent.core.audit
 object AuditConstants {
     const val REPORT_SCHEMA_VERSION = 1
     const val RESUME_SCHEMA_VERSION = 1
+    const val CHECKPOINT_SCHEMA_VERSION = 2
 
     const val DEFAULT_RATE_LIMIT_MS = 1_000L // 1 request/second default
     const val MIN_RATE_LIMIT_MS = 250L
@@ -16,8 +17,15 @@ object AuditConstants {
     const val HARD_MAX_REQUESTS_PER_RUN = 200
     const val REQUEST_TIMEOUT_MS = 10_000
     const val MAX_REDIRECTS = 3
+    const val MAX_REDIRECT_HOPS_LIMIT = 5
     const val MAX_RETRY_AFTER_MS = 60_000L
     const val MAX_RATE_LIMIT_RETRIES = 2
+
+    const val DEFAULT_MAX_PARALLEL_CHECKS = 3
+    const val MAX_PARALLEL_CHECKS = 4
+    const val DEFAULT_MODULE_STUCK_TIMEOUT_MS = 20_000L
+    const val MAX_MORNING_QUEUE_ITEMS = 50
+    const val MAX_REQUEST_LEDGER_ENTRIES = 250
 
     const val MAX_EVIDENCE_CHARS = 800
     const val MAX_AI_EVIDENCE_CHARS = 600
@@ -101,6 +109,76 @@ enum class AuditModuleKind {
     SHOPIFY_READ_ONLY
 }
 
+enum class PermissionTier {
+    NORMAL,
+    MAJOR,
+    CRITICAL
+}
+
+enum class BossDecision {
+    ALLOW,
+    DENY_AND_QUEUE
+}
+
+enum class RunMode {
+    MANUAL,
+    NIGHT_ENVELOPE
+}
+
+enum class MorningQueueStatus {
+    PENDING,
+    APPROVED,
+    DISMISSED,
+    BLOCKED_SCOPE
+}
+
+/**
+ * Per-entry in-scope pattern with explicit apex matching switch for wildcards.
+ * Default [includeApex] = true so `*.example.com` includes `example.com` and subdomains.
+ */
+data class ScopeEntry(
+    val pattern: String,
+    val includeApex: Boolean = true
+)
+
+data class NightEnvelope(
+    val id: String = "",
+    val programName: String = "",
+    val profileDigest: String = "",
+    val allowedScopeSubset: List<String> = emptyList(),
+    val maxRequests: Int = AuditConstants.DEFAULT_MAX_REQUESTS_PER_RUN,
+    val startTimeMs: Long = 0L,
+    val endTimeMs: Long = 0L,
+    val confirmedByUser: Boolean = false,
+    val cancelled: Boolean = false
+)
+
+data class MorningQueueItem(
+    val id: String,
+    val programName: String,
+    val profileDigest: String,
+    val module: String,
+    val target: String,
+    val tier: PermissionTier,
+    val reason: String,
+    val createdAtMs: Long,
+    val status: MorningQueueStatus = MorningQueueStatus.PENDING,
+    val resolutionNote: String = ""
+)
+
+data class RequestLedgerEntry(
+    val method: String,
+    val safeUrl: String,
+    val statusCode: Int,
+    val cached: Boolean,
+    val timestampMs: Long
+)
+
+data class RateLimitSnapshot(
+    val lastRequestAtMs: Long = -1L,
+    val backoffUntilMs: Long = 0L
+)
+
 data class ProgramProfile(
     val programName: String = "",
     val platformUsername: String = "",
@@ -114,7 +192,13 @@ data class ProgramProfile(
     val minRequestIntervalMs: Long = AuditConstants.DEFAULT_RATE_LIMIT_MS,
     val maxRequestsPerRun: Int = AuditConstants.DEFAULT_MAX_REQUESTS_PER_RUN,
     val authorizedByUser: Boolean = false,
-    val shopifyModeEnabled: Boolean = false
+    val shopifyModeEnabled: Boolean = false,
+    val scopeEntries: List<ScopeEntry> = emptyList(),
+    val redirectApprovedHosts: List<String> = emptyList(),
+    val shopifyCheckoutHosts: List<String> = emptyList(),
+    val profileVersion: Int = 1,
+    val maxParallelChecks: Int = AuditConstants.DEFAULT_MAX_PARALLEL_CHECKS,
+    val moduleStuckTimeoutMs: Long = AuditConstants.DEFAULT_MODULE_STUCK_TIMEOUT_MS
 ) {
     fun effectiveIntervalMs(): Long =
         if (minRequestIntervalMs <= 0L) AuditConstants.DEFAULT_RATE_LIMIT_MS
@@ -123,6 +207,56 @@ data class ProgramProfile(
     fun effectiveMaxRequests(): Int =
         if (maxRequestsPerRun <= 0) AuditConstants.DEFAULT_MAX_REQUESTS_PER_RUN
         else maxRequestsPerRun.coerceIn(1, AuditConstants.HARD_MAX_REQUESTS_PER_RUN)
+
+    fun effectiveMaxParallelChecks(): Int =
+        maxParallelChecks.coerceIn(1, AuditConstants.MAX_PARALLEL_CHECKS)
+
+    fun effectiveModuleStuckTimeoutMs(): Long =
+        if (moduleStuckTimeoutMs <= 0L) AuditConstants.DEFAULT_MODULE_STUCK_TIMEOUT_MS
+        else moduleStuckTimeoutMs.coerceIn(200L, 120_000L)
+
+    /**
+     * Authoritative list of in-scope entries preserving per-entry [ScopeEntry.includeApex].
+     * If [scopeEntries] is empty, derives entries from [inScopeDomains] with `includeApex = true`.
+     */
+    fun effectiveScopeEntries(): List<ScopeEntry> {
+        val raw = if (scopeEntries.isNotEmpty()) {
+            scopeEntries
+        } else {
+            inScopeDomains.map { ScopeEntry(pattern = it, includeApex = true) }
+        }
+        return raw.filter { it.pattern.isNotBlank() }.map { it.copy(pattern = it.pattern.trim()) }
+    }
+
+    /** Stable SHA-256 digest binding a Night Envelope strictly to this exact profile state. */
+    fun profileDigest(): String {
+        val canonical = buildString {
+            append(profileVersion).append('|')
+            append(programName.trim()).append('|')
+            append(platformUsername.trim()).append('|')
+            append(targetUrl.trim().lowercase()).append('|')
+            effectiveScopeEntries()
+                .sortedWith(compareBy({ it.pattern.lowercase() }, { it.includeApex }))
+                .forEach { append(it.pattern.lowercase()).append(':').append(it.includeApex).append(',') }
+            append('|')
+            excludedDomains.map { it.trim().lowercase() }.filter { it.isNotEmpty() }.sorted().forEach { append(it).append(',') }
+            append('|')
+            redirectApprovedHosts.map { it.trim().lowercase() }.filter { it.isNotEmpty() }.sorted().forEach { append(it).append(',') }
+            append('|')
+            shopifyCheckoutHosts.map { it.trim().lowercase() }.filter { it.isNotEmpty() }.sorted().forEach { append(it).append(',') }
+            append('|')
+            allowedPorts.sorted().joinTo(this, ",")
+            append('|').append(allowListedPrivateTargets)
+            append('|').append(automationRulesText.trim())
+            append('|').append(rewardInfoText.trim())
+            append('|').append(effectiveIntervalMs())
+            append('|').append(effectiveMaxRequests())
+            append('|').append(authorizedByUser)
+            append('|').append(shopifyModeEnabled)
+        }
+        val hash = java.security.MessageDigest.getInstance("SHA-256").digest(canonical.toByteArray(Charsets.UTF_8))
+        return hash.joinToString("") { "%02x".format(it) }.take(24)
+    }
 
     fun userAgent(): String {
         val cleanUser = platformUsername
@@ -135,9 +269,10 @@ data class ProgramProfile(
 
     /** Formats scope text compatible with the ported v4 classifier rules. */
     fun toScopeText(): String = buildString {
-        if (inScopeDomains.isNotEmpty()) {
+        val entries = effectiveScopeEntries()
+        if (entries.isNotEmpty()) {
             appendLine("In-scope:")
-            inScopeDomains.forEach { if (it.isNotBlank()) appendLine(it.trim()) }
+            entries.forEach { if (it.pattern.isNotBlank()) appendLine(it.pattern.trim()) }
         }
         if (excludedDomains.isNotEmpty()) {
             appendLine("Out-of-scope:")
@@ -150,7 +285,28 @@ data class ProgramProfile(
         if (programName.isBlank()) errors.add("Program name is required.")
         if (platformUsername.isBlank()) errors.add("Platform username is required for User-Agent.")
         if (targetUrl.isBlank()) errors.add("Target URL or domain is required.")
-        if (inScopeDomains.none { it.isNotBlank() }) errors.add("At least one in-scope domain is required.")
+        val entries = effectiveScopeEntries()
+        if (entries.isEmpty()) {
+            errors.add("At least one in-scope domain is required.")
+        } else {
+            entries.forEach { e ->
+                if (ScopeGate.isOverlyBroadWildcard(e.pattern)) {
+                    errors.add("Overly broad wildcard '${e.pattern}' is not allowed.")
+                }
+            }
+        }
+        redirectApprovedHosts.forEach { h ->
+            val trimmed = h.trim()
+            if (trimmed.startsWith("*.")) {
+                errors.add("Redirect host '$trimmed' must be an exact hostname, not a wildcard.")
+            }
+        }
+        shopifyCheckoutHosts.forEach { h ->
+            val trimmed = h.trim()
+            if (trimmed.startsWith("*.")) {
+                errors.add("Shopify checkout host '$trimmed' must be an exact hostname, not a wildcard.")
+            }
+        }
         if (!authorizedByUser) errors.add("Explicit user authorization checkbox is required.")
         return errors
     }
@@ -182,7 +338,8 @@ data class PlanEntry(
     val requestTypes: List<String>,
     val estimatedRequestCount: Int,
     val risky: Boolean,
-    val reason: String
+    val reason: String,
+    val tier: PermissionTier = PermissionTier.CRITICAL
 )
 
 data class ExecutionPlan(
@@ -211,7 +368,8 @@ data class ApprovalRequest(
     val entry: PlanEntry,
     val index: Int,
     val total: Int,
-    val planDigest: String
+    val planDigest: String,
+    val tier: PermissionTier = entry.tier
 )
 
 data class CheckResult(
@@ -268,7 +426,7 @@ data class AuditReport(
  * Intentionally stores NO approvals, NO credentials, NO cookies, and NO raw response bodies.
  */
 data class AuditResumeState(
-    val schemaVersion: Int = AuditConstants.RESUME_SCHEMA_VERSION,
+    val schemaVersion: Int = AuditConstants.CHECKPOINT_SCHEMA_VERSION,
     val runId: String,
     val programName: String,
     val targetUrl: String,
@@ -278,7 +436,14 @@ data class AuditResumeState(
     val findings: List<AuditFinding>,
     val requestsUsed: Int,
     val updatedAtMs: Long,
-    val haltedReason: String = ""
+    val haltedReason: String = "",
+    val remainingModules: List<String> = emptyList(),
+    val skippedModules: Map<String, String> = emptyMap(),
+    val rateLimitSnapshot: RateLimitSnapshot? = null,
+    val requestLedger: List<RequestLedgerEntry> = emptyList(),
+    val sanitizedCachedMeta: Map<String, String> = emptyMap(),
+    val profileDigest: String = "",
+    val budgetLimit: Int = 0
 )
 
 /**
